@@ -57,10 +57,13 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     expect(dfApi).toContain("./apps/api/drizzle");
     expect(dfApi).toContain("rm -rf /usr/local/lib/node_modules/npm");
     expect(dfWeb).toContain("nginxinc/nginx-unprivileged:1.27-alpine@sha256:");
+    expect(dfWeb).toContain("apk upgrade --no-cache");
+    expect(dfWeb).toContain("USER 101");
     expect(dfAnalytics).toContain("python:3.12-slim@sha256:");
     expect(dfAnalytics).toContain("ghcr.io/astral-sh/uv:0.7.12@sha256:");
     expect(dfAnalytics).toContain("AS builder");
     expect(dfAnalytics).toContain("COPY --chown=analytics:analytics --from=builder /app/services/analytics/.venv");
+    expect(dfAnalytics).toContain("apt-get upgrade -y --no-install-recommends");
 
     const prodCompose = fs.readFileSync(path.join(repoRoot, "infra", "docker-compose.prod.yml"), "utf8");
     expect(prodCompose).toContain("postgres:16-alpine@sha256:");
