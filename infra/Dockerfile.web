@@ -14,7 +14,12 @@ RUN pnpm --filter @supermarket/shared build && pnpm --filter @supermarket/web bu
 
 FROM nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0 AS runner
 USER root
-RUN apk upgrade --no-cache
+# Patch Alpine OS packages and strip unused optional dynamic Nginx modules (xslt/njs/image-filter/geoip/otel)
+# so unused native XML/image parsers (libxml2, libxslt, gd, tiff) are not shipped in the production SPA container.
+RUN apk upgrade --no-cache \
+    && for pkg in nginx-module-xslt nginx-module-njs nginx-module-image-filter nginx-module-geoip nginx-module-otel libxml2; do \
+         apk info -e "$pkg" >/dev/null 2>&1 && apk del --no-cache "$pkg" || true; \
+       done
 USER 101
 COPY infra/nginx-security-headers.conf /etc/nginx/conf.d/security-headers.inc
 COPY infra/nginx.conf /etc/nginx/conf.d/default.conf

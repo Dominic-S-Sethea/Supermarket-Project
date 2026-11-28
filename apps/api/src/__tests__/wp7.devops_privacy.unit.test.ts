@@ -59,6 +59,7 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     expect(dfWeb).toContain("nginxinc/nginx-unprivileged:1.27-alpine@sha256:");
     expect(dfWeb).toContain("apk upgrade --no-cache");
     expect(dfWeb).toContain("USER 101");
+    expect(dfWeb).toContain("nginx-module-xslt");
     expect(dfAnalytics).toContain("python:3.12-slim@sha256:");
     expect(dfAnalytics).toContain("ghcr.io/astral-sh/uv:0.7.12@sha256:");
     expect(dfAnalytics).toContain("AS builder");
