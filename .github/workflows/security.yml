@@ -56,7 +56,7 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile-path: apps/pos/src-tauri/Cargo.lock
+          working-directory: apps/pos/src-tauri
 
   docker-build-and-trivy:
     name: Production Docker Builds & Trivy Vulnerability Scans
@@ -70,7 +70,7 @@ jobs:
       - name: Build Python Analytics worker image
         run: docker build -f infra/Dockerfile.analytics -t supermarket-os-analytics:ci .
       - name: Trivy scan API image (CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: supermarket-os-api:ci
           format: table
@@ -78,7 +78,7 @@ jobs:
           ignore-unfixed: true
           exit-code: 1
       - name: Trivy scan Web image (CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: supermarket-os-web:ci
           format: table
@@ -86,7 +86,7 @@ jobs:
           ignore-unfixed: true
           exit-code: 1
       - name: Trivy scan Analytics image (CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: supermarket-os-analytics:ci
           format: table
