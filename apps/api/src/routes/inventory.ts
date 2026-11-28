@@ -37,7 +37,11 @@ import {
   taxRates,
 } from "../db/index.js";
 import { getPgErrorCode } from "../app.js";
-import { depleteFefoBatchesTx, getLiveStockForProductsTx } from "../lib/stockLedger.js";
+import {
+  deactivateClearancePromosIfExhaustedTx,
+  depleteFefoBatchesTx,
+  getLiveStockForProductsTx,
+} from "../lib/stockLedger.js";
 import { requireRole } from "../plugins/auth.js";
 
 const UuidSchema = z.string().uuid();
@@ -268,6 +272,10 @@ export async function inventoryRoutes(app: FastifyInstance) {
           .update(inventoryBatches)
           .set({ status: "expired", qtyRemaining: 0 })
           .where(eq(inventoryBatches.id, id));
+
+        if (lockedBatch.status === "clearance") {
+          await deactivateClearancePromosIfExhaustedTx(tx, [lockedBatch.productId]);
+        }
 
         await tx.insert(stockMovements).values({
           id: generateUuidV7(),
@@ -627,12 +635,15 @@ export async function inventoryRoutes(app: FastifyInstance) {
         });
       }
       const foundProds = await db
-        .select({ id: products.id })
+        .select({ id: products.id, unitMode: products.unitMode })
         .from(products)
         .where(inArray(products.id, uniquePids));
       if (foundProds.length !== uniquePids.length) {
         return reply.status(400).send({ error: "One or more line productId values do not exist." });
       }
+      const prodUnitModeMap = new Map(
+        foundProds.map((p) => [p.id, (p.unitMode ?? "each") as UnitMode])
+      );
 
       const actorName = req.authUser!.fullName;
       const poNumber = `PO-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${generateUuidV7()
@@ -641,7 +652,13 @@ export async function inventoryRoutes(app: FastifyInstance) {
 
       const totalCases = data.lines.reduce((s, l) => s + l.orderedCases, 0);
       const estimatedCostCents = data.lines.reduce(
-        (s, l) => s + l.orderedCases * l.caseQty * l.unitCostCents,
+        (s, l) =>
+          s +
+          computeInventoryValueCents(
+            l.orderedCases * l.caseQty,
+            l.unitCostCents,
+            prodUnitModeMap.get(l.productId) ?? "each"
+          ),
         0
       );
 
@@ -668,7 +685,11 @@ export async function inventoryRoutes(app: FastifyInstance) {
             caseQty: l.caseQty,
             orderedCases: l.orderedCases,
             unitCostCents: l.unitCostCents,
-            lineTotalCents: l.orderedCases * l.caseQty * l.unitCostCents,
+            lineTotalCents: computeInventoryValueCents(
+              l.orderedCases * l.caseQty,
+              l.unitCostCents,
+              prodUnitModeMap.get(l.productId) ?? "each"
+            ),
           }))
         );
 
@@ -798,7 +819,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
       const createdAlerts: { productId: string; resultingMarginBp: number }[] = [];
 
       let grnOutcome:
-        | { errorStatus: 404 | 409; error: string }
+        | { errorStatus: 400 | 404 | 409; error: string }
         | { errorStatus: null; grnId: string; variancesCreated: number };
 
       try {
@@ -840,6 +861,24 @@ export async function inventoryRoutes(app: FastifyInstance) {
                 errorStatus: 409 as const,
                 error: "GRN supplierId does not match the referenced purchase order supplier.",
               };
+            }
+            // Enforce caseQty parity between GRN lines and referenced PO lines (BD-10)
+            const refPoLines = await tx
+              .select({
+                productId: purchaseOrderLines.productId,
+                caseQty: purchaseOrderLines.caseQty,
+              })
+              .from(purchaseOrderLines)
+              .where(eq(purchaseOrderLines.poId, data.poId));
+            const poCaseQtyByProduct = new Map(refPoLines.map((pl) => [pl.productId, pl.caseQty]));
+            for (const line of data.lines) {
+              const expectedCaseQty = poCaseQtyByProduct.get(line.productId);
+              if (expectedCaseQty !== undefined && line.caseQty !== expectedCaseQty) {
+                return {
+                  errorStatus: 400 as const,
+                  error: `GRN caseQty (${line.caseQty}) does not match referenced PO caseQty (${expectedCaseQty}) for product ${line.productId}.`,
+                };
+              }
             }
           }
 
@@ -1217,6 +1256,14 @@ export async function inventoryRoutes(app: FastifyInstance) {
                 }
               } else if (!data.partialDelivery && pl.receivedCases < pl.orderedCases && !priorOpenShort) {
                 const unitDiff = orderedUnits - receivedUnitsTotal;
+                const [unrecProdMeta] = prodStateMap.has(pl.productId)
+                  ? [{ unitMode: prodStateMap.get(pl.productId)!.unitMode }]
+                  : await tx
+                      .select({ unitMode: products.unitMode })
+                      .from(products)
+                      .where(eq(products.id, pl.productId))
+                      .limit(1);
+                const unrecUnitMode = (unrecProdMeta?.unitMode ?? "each") as UnitMode;
                 await tx.insert(grnVariances).values({
                   grnId: grn.id,
                   poId: data.poId,
@@ -1227,7 +1274,11 @@ export async function inventoryRoutes(app: FastifyInstance) {
                   receivedQtyUnits: receivedUnitsTotal,
                   poUnitCostCents: pl.unitCostCents,
                   invoiceUnitCostCents: pl.unitCostCents,
-                  financialImpactCents: unitDiff * pl.unitCostCents,
+                  financialImpactCents: computeInventoryValueCents(
+                    unitDiff,
+                    pl.unitCostCents,
+                    unrecUnitMode
+                  ),
                   status: "open",
                 });
                 variancesCreated++;
@@ -1394,6 +1445,11 @@ export async function inventoryRoutes(app: FastifyInstance) {
       });
 
       if (!result) return reply.status(404).send({ error: "Product not found" });
+      const canSeeFinancials = ["owner", "manager", "accountant"].includes(req.authUser!.role);
+      if (!canSeeFinancials) {
+        const { varianceCostCents: _vc, ...pub } = result;
+        return pub;
+      }
       return result;
     }
   );

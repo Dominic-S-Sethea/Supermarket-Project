@@ -152,7 +152,7 @@ export async function loyaltyRoutes(app: FastifyInstance) {
             action: "customer_enroll",
             entityType: "customer",
             entityId: row.id,
-            detailsJson: { phone: row.phone, fullName: row.fullName },
+            detailsJson: { customerId: row.id, rfmSegment: row.rfmSegment },
           });
           return row;
         });

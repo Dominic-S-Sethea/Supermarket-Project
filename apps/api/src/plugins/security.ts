@@ -105,16 +105,21 @@ interface RateBucket {
 }
 
 const buckets = new Map<string, RateBucket>();
+const MAX_INMEM_MAP_SIZE = 10_000;
+const SWEEP_INTERVAL_MS = 30_000;
+let lastBucketsSweepAt = 0;
 
 export function resetRateLimits() {
   buckets.clear();
+  lastBucketsSweepAt = 0;
 }
 
 export function createRateLimiter(opts: { keyPrefix: string; windowMs: number; max: number }) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
     const now = Date.now();
-    // Periodically sweep expired buckets to stay memory-bounded
-    if (buckets.size > 5000) {
+    // Time-throttled expired sweep + O(1) FIFO cap to prevent unbounded heap growth and O(N) sweep storms
+    if (buckets.size > 5000 && now - lastBucketsSweepAt >= SWEEP_INTERVAL_MS) {
+      lastBucketsSweepAt = now;
       for (const [k, b] of buckets) {
         if (b.resetAt <= now) buckets.delete(k);
       }
@@ -122,6 +127,10 @@ export function createRateLimiter(opts: { keyPrefix: string; windowMs: number; m
     const key = `${opts.keyPrefix}:${req.ip ?? "local"}`;
     const cur = buckets.get(key);
     if (!cur || cur.resetAt <= now) {
+      if (!cur && buckets.size >= MAX_INMEM_MAP_SIZE) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
       buckets.set(key, { count: 1, resetAt: now + opts.windowMs });
       return;
     }
@@ -151,11 +160,13 @@ const MAX_FAILED_PIN_GLOBAL = 15;
 
 const ipLockouts = new Map<string, LockoutRecord>();
 const globalLockouts = new Map<string, LockoutRecord>();
+let lastLockoutSweepAt = 0;
 let authLockoutsTotal = 0;
 
 export function resetLoginLockouts() {
   ipLockouts.clear();
   globalLockouts.clear();
+  lastLockoutSweepAt = 0;
 }
 
 export function getAuthLockoutTotal(): number {
@@ -171,11 +182,18 @@ function normalizeIpKey(username: string, ip?: string): string {
 }
 
 function sweepBucketMap(map: Map<string, LockoutRecord>, now: number) {
-  if (map.size <= 5000) return;
-  for (const [k, v] of map) {
-    if (v.lockedUntil <= now && v.failures.every((ts) => now - ts > LOCKOUT_WINDOW_MS)) {
-      map.delete(k);
+  if (map.size > 5000 && now - lastLockoutSweepAt >= SWEEP_INTERVAL_MS) {
+    lastLockoutSweepAt = now;
+    for (const [k, v] of map) {
+      if (v.lockedUntil <= now && v.failures.every((ts) => now - ts > LOCKOUT_WINDOW_MS)) {
+        map.delete(k);
+      }
     }
+  }
+  while (map.size >= MAX_INMEM_MAP_SIZE) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
   }
 }
 

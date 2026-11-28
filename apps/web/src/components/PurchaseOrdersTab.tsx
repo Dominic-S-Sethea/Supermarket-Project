@@ -182,30 +182,30 @@ export function PurchaseOrdersTab({
 
   return (
     <div className="stack-md">
-      <div className="kpi-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
-        <div className="kpi-card">
+      <div className="kpi-strip">
+        <div className="kpi-tile">
           <div className="kpi-label">Total Persistent POs</div>
           <div className="kpi-value mono">{orders.length}</div>
-          <div className="kpi-meta">Latest 30 replenishment orders</div>
+          <div className="kpi-sub">Latest 30 replenishment orders</div>
         </div>
-        <div className="kpi-card">
+        <div className="kpi-tile">
           <div className="kpi-label">Awaiting Receipt</div>
           <div className="kpi-value mono">
             {orders.filter((o) => ["draft", "approved", "sent", "partially_received"].includes(o.status)).length}
           </div>
-          <div className="kpi-meta">Open on receiving dock</div>
+          <div className="kpi-sub">Open on receiving dock</div>
         </div>
-        <div className="kpi-card">
+        <div className="kpi-tile">
           <div className="kpi-label">Open Commitment</div>
           <div className="kpi-value mono">{formatMoney(openPoValueCents)}</div>
-          <div className="kpi-meta">Estimated vendor PO cost</div>
+          <div className="kpi-sub">Estimated vendor PO cost</div>
         </div>
-        <div className="kpi-card">
+        <div className="kpi-tile">
           <div className="kpi-label">Fully Received</div>
           <div className="kpi-value mono">
             {orders.filter((o) => o.status === "received").length}
           </div>
-          <div className="kpi-meta">Closed against GRN</div>
+          <div className="kpi-sub">Closed against GRN</div>
         </div>
       </div>
 
@@ -362,21 +362,21 @@ export function PurchaseOrdersTab({
                     <CheckCircle2 size={13} /> Approve PO
                   </button>
                 )}
-                {(detail.order.status === "draft" || detail.order.status === "approved") && (
+                {detail.order.status === "approved" && (
                   <button
                     type="button"
                     className="btn btn-sm"
                     disabled={busyId !== null}
                     onClick={() => void handleStatusChange(detail.order, "sent")}
                   >
-                    <Send size={13} /> Mark Sent to Vendor
+                    <Send size={13} aria-hidden="true" /> Mark Sent to Vendor
                   </button>
                 )}
-                {!["received", "cancelled"].includes(detail.order.status) && (
+                {["draft", "approved", "sent"].includes(detail.order.status) && (
                   <ConfirmActionButton
                     label={
                       <>
-                        <XCircle size={13} /> Cancel PO
+                        <XCircle size={13} aria-hidden="true" /> Cancel PO
                       </>
                     }
                     confirmLabel="Confirm Cancel PO"

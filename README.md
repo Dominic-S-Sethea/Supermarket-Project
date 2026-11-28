@@ -30,7 +30,8 @@ pnpm db:seed
 # 4. Run Python Analytics & ML Worker (ABC-XYZ, Forecasts, Market Basket, Loss Prevention)
 pnpm analytics:run
 
-# 5. Run full verification (typecheck + shared/web unit tests + live Postgres API integration tests)
+# 5. Run full verification (typecheck + shared/web unit tests + isolated Postgres API integration tests)
+#    Note: API integration tests require DATABASE_URL_TEST pointing to an isolated test database.
 pnpm typecheck
 pnpm test
 

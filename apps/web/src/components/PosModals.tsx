@@ -423,14 +423,14 @@ export function ShiftCloseModal({
           </span>
         </div>
       ) : (
-        <div className="banner banner-amber">
+        <div className="banner banner-amber" role="status">
           <span>
-            No open shift record found for REG-01 — confirm starting float below to reconcile today&apos;s lane cash.
+            No open shift record found for REG-01 — open a register shift first via Lane Tools → Open Shift before closing a blind Z-Report.
           </span>
         </div>
       )}
       {shiftError && (
-        <div className="banner banner-red" role="alert">
+        <div id="shift-close-error-banner" className="banner banner-red" role="alert">
           {shiftError}
         </div>
       )}
@@ -442,7 +442,7 @@ export function ShiftCloseModal({
             className="input mono"
             value={fallbackFloatInput}
             onChange={(e) => onFallbackFloatChange(e.target.value)}
-            disabled={closingShift}
+            disabled
           />
         </div>
       )}
@@ -454,8 +454,10 @@ export function ShiftCloseModal({
           inputMode="decimal"
           placeholder="0.00"
           value={blindCashInput}
+          aria-invalid={Boolean(shiftError)}
+          aria-describedby={shiftError ? "shift-close-error-banner" : undefined}
           onChange={(e) => onBlindCashChange(e.target.value)}
-          disabled={closingShift}
+          disabled={closingShift || !activeShift}
         />
       </div>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -463,7 +465,7 @@ export function ShiftCloseModal({
           id="submit-blind-close-btn"
           type="button"
           className="btn btn-primary"
-          disabled={closingShift || !blindValid}
+          disabled={closingShift || !activeShift || !blindValid}
           onClick={onSubmit}
         >
           {closingShift ? "Closing Shift..." : "Submit Blind Count & Generate Z-Report"}
@@ -497,7 +499,7 @@ export function DeadLetterModal({
   entries: DeadLetterPosSale[];
   syncingQueue: boolean;
   canVoidOrRefund: boolean;
-  onRetry: (entry: DeadLetterPosSale, stripCoupon: boolean) => void;
+  onRetry: (entry: DeadLetterPosSale, stripCoupon: boolean, rebindShift?: boolean) => void;
   onDismiss: (saleId: string) => void;
   onClose: () => void;
 }) {
@@ -566,6 +568,16 @@ export function DeadLetterModal({
                       onClick={() => onRetry(entry, true)}
                     >
                       Retry Without Coupon
+                    </button>
+                  )}
+                  {canVoidOrRefund && (entry.sale.shiftId || entry.sale.supervisorOverrideId) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={syncingQueue}
+                      onClick={() => onRetry(entry, false, true)}
+                    >
+                      Retry on Active Shift
                     </button>
                   )}
                   <a

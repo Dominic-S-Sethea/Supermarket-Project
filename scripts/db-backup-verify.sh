@@ -44,14 +44,23 @@ echo "[dr-backup] Restoring archive into ${VERIFY_DB}..."
 docker exec -i "$PG_CONTAINER" pg_restore -U "$PG_USER" -d "$VERIFY_DB" --no-owner --no-acl --exit-on-error < "$DUMP_PATH"
 
 # Dynamically discover EVERY base table in the public schema (no hand-curated blind spots)
-mapfile -t SRC_TABLES < <(
+# Capture query outputs first so command failures trigger set -e instead of being masked by < <(...)
+SRC_TABLES_RAW=$(
   docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$SRC_DB" -tAc \
     "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name;"
 )
-mapfile -t DST_TABLES < <(
+DST_TABLES_RAW=$(
   docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$VERIFY_DB" -tAc \
     "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name;"
 )
+mapfile -t SRC_TABLES <<< "$SRC_TABLES_RAW"
+mapfile -t DST_TABLES <<< "$DST_TABLES_RAW"
+if [[ "${#SRC_TABLES[@]}" -eq 1 && -z "${SRC_TABLES[0]}" ]]; then
+  SRC_TABLES=()
+fi
+if [[ "${#DST_TABLES[@]}" -eq 1 && -z "${DST_TABLES[0]}" ]]; then
+  DST_TABLES=()
+fi
 
 if [[ "${#SRC_TABLES[@]}" -eq 0 ]]; then
   echo "[dr-backup] ERROR: No public base tables found in ${SRC_DB}" >&2
@@ -78,15 +87,18 @@ COUNT_SQL=$(build_count_sql)
 declare -A SRC_COUNTS
 declare -A DST_COUNTS
 
+SRC_COUNTS_RAW=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$SRC_DB" -tAq -c "$COUNT_SQL")
+DST_COUNTS_RAW=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$VERIFY_DB" -tAq -c "$COUNT_SQL")
+
 while IFS='|' read -r tbl cnt; do
   [[ -z "$tbl" ]] && continue
   SRC_COUNTS["$tbl"]="$cnt"
-done < <(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$SRC_DB" -tAq -c "$COUNT_SQL")
+done <<< "$SRC_COUNTS_RAW"
 
 while IFS='|' read -r tbl cnt; do
   [[ -z "$tbl" ]] && continue
   DST_COUNTS["$tbl"]="$cnt"
-done < <(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$VERIFY_DB" -tAq -c "$COUNT_SQL")
+done <<< "$DST_COUNTS_RAW"
 
 for tbl in "${SRC_TABLES[@]}"; do
   src_cnt="${SRC_COUNTS[$tbl]:-MISSING}"

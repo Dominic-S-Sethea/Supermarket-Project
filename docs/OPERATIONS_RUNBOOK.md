@@ -19,17 +19,27 @@ Start from `.env.production.template` (copy to `.env`, set `chmod 600 .env`) and
   - Terminate TLS at your upstream load balancer/ingress and set `X-Forwarded-Proto: https` and `COOKIE_SECURE=true`.
   - Nginx emits `Strict-Transport-Security` only when `$smos_effective_scheme` is `https`, preventing plain-HTTP LAN cache lockout.
 
-## 2. Database Migrations (Zero Data-Loss Path)
+## 2. Database Migrations & First-Time Owner Bootstrap (Zero Data-Loss Path)
 
-Never use `pnpm db:push` against production databases. Always run versioned Drizzle SQL migrations plus constraint/view reconciliation:
+Never use `pnpm db:push` against production databases. Always run versioned Drizzle SQL migrations plus constraint/view reconciliation (`infra/docker-compose.prod.yml` automatically runs the one-shot `migrate` service before starting `api` and `analytics`):
 
 ```bash
-# From workspace source
+# Start full hardened production stack (loads .env from repo root)
+docker compose --env-file .env -f infra/docker-compose.prod.yml up -d --build
+
+# Or run migrations manually from workspace source
 pnpm db:migrate
 
-# Inside the production API container (drizzle/ and migrateProd.js are bundled in /app/apps/api)
+# Or manually inside the production API container (drizzle/ and migrateProd.js are bundled in /app/apps/api)
 node apps/api/dist/db/migrateProd.js
+
+# First-time production owner bootstrap (empty database only; requires 8+ char PIN)
+BOOTSTRAP_OWNER_USERNAME=owner BOOTSTRAP_OWNER_PIN="<8+-char-secret-pin>" \
+  BOOTSTRAP_OWNER_FULL_NAME="Store Owner" \
+  node apps/api/dist/db/bootstrapProd.js
 ```
+
+> **Reverse-Proxy `TRUST_PROXY` Guidance:** Set `TRUST_PROXY=1` when traffic reaches Nginx directly, or `TRUST_PROXY=2` when an upstream TLS load balancer sits in front of the Nginx `web` container. Numeric hop counts only trust private/loopback proxy addresses.
 
 ## 3. Encrypted Backups, Restore Verification & RPO/RTO Targets
 

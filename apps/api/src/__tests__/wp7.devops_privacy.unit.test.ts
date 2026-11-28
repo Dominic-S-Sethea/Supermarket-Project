@@ -110,9 +110,17 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     expect(pseudoA).not.toContain("Jordan");
 
     const sanitized = sanitizeMetricsForExternalAi(
-      { cashierName: "Jordan Brooks", phone: "+855123456", voidRatePct: 5.5 },
+      {
+        name: "Heineken Original 6-Pack",
+        departmentName: "Beer & Cider",
+        cashierName: "Jordan Brooks",
+        phone: "+855123456",
+        voidRatePct: 5.5,
+      },
       true
     );
+    expect(sanitized.name).toBe("Heineken Original 6-Pack");
+    expect(sanitized.departmentName).toBe("Beer & Cider");
     expect(sanitized.cashierName).toBe(pseudoA);
     expect(sanitized.phone).toBe("[REDACTED]");
     expect(sanitized.voidRatePct).toBe(5.5);
@@ -181,5 +189,42 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     expect(prodTemplate).toContain("ENABLE_SANDBOX_PAYMENT_SIMULATION=false");
     expect(prodTemplate).toContain("VITE_ENABLE_DEMO_LOGIN=false");
     expect(prodTemplate).not.toContain("supermarket_dev_password");
+
+    // V1.0 Audit Remediation (Batch 6) hardening invariants
+    const prodCompose = fs.readFileSync(path.join(repoRoot, "infra", "docker-compose.prod.yml"), "utf8");
+    expect(prodCompose).toContain("migrate:");
+    expect(prodCompose).toContain("migrateProd.js");
+    expect(prodCompose).toContain("PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?");
+    expect(prodCompose).toContain("ENABLE_OPENAPI_DOCS: ${ENABLE_OPENAPI_DOCS:-false}");
+    expect(prodCompose).toContain("STORE_TIMEZONE:");
+
+    const nginxConf = fs.readFileSync(path.join(repoRoot, "infra", "nginx.conf"), "utf8");
+    expect(nginxConf).toContain("server_tokens off;");
+    expect(nginxConf).toContain("location = /api/ai/chat/stream");
+    expect(nginxConf).toContain("location = /index.html");
+
+    const secYml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "security.yml"), "utf8");
+    expect(secYml).toContain("checks: write");
+    expect(secYml).toContain("concurrency:");
+
+    const backupSh = fs.readFileSync(path.join(repoRoot, "scripts", "db-backup.sh"), "utf8");
+    expect(backupSh).toContain("pg_restore -l");
+    expect(backupSh).toContain("ALLOW_UNENCRYPTED_OFFSITE");
+
+    const stressMjs = fs.readFileSync(path.join(repoRoot, "scripts", "stress-test.mjs"), "utf8");
+    expect(stressMjs).toContain("SELECT avg_cost_cents FROM products");
+    expect(stressMjs).toContain("ALLOW_STRESS_ON_DB");
+
+    const syncRules = fs
+      .readFileSync(path.join(repoRoot, "infra", "powersync", "sync-rules.yaml"), "utf8")
+      .split(/\r?\n/)
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    expect(syncRules).not.toContain("avg_cost_cents");
+    expect(syncRules).not.toContain("unit_cost_cents");
+    expect(syncRules).not.toContain("min_margin_bp");
+    expect(syncRules).not.toContain("FROM users");
+
+    expect(escposRs).toContain("encode_cp858");
   });
 });

@@ -46,27 +46,62 @@ export async function applyDatabaseConstraintsAndViews() {
       ON targeted_coupons (upper(code));
   `);
 
+  await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_sale_payments_intent_not_null
+      ON sale_payments (payment_intent_id)
+      WHERE payment_intent_id IS NOT NULL;
+  `);
+
+  await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_pos_shifts_z_report_no
+      ON pos_shifts (z_report_no)
+      WHERE z_report_no IS NOT NULL;
+  `);
+
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS idx_inventory_batches_fefo_active
+      ON inventory_batches (product_id, best_before_date, id)
+      WHERE qty_remaining > 0 AND status IN ('active', 'clearance');
+  `);
+
+  await db.execute(sql`
+    ALTER TABLE parked_baskets DROP CONSTRAINT IF EXISTS parked_baskets_hold_code_unique;
+  `);
+
+  await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_parked_baskets_active_hold_code
+      ON parked_baskets (hold_code)
+      WHERE status = 'parked';
+  `);
+
+  await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_supplier_products_primary
+      ON supplier_products (product_id)
+      WHERE is_primary = true;
+  `);
+
   // Drop redundant indexes superseded by column-level UNIQUE constraints (M-09)
   await db.execute(sql`DROP INDEX IF EXISTS uq_stock_baselines_product;`);
   await db.execute(sql`DROP INDEX IF EXISTS idx_store_footfall_bucket;`);
 
   // PostgreSQL pg_trgm GIN indexes for fast wildcard ILIKE catalog/barcode search (M-06)
-  await db.execute(sql`CREATE EXTENSION IF NOT EXISTS pg_trgm;`);
+  // Guarded so non-superuser managed PostgreSQL instances do not crash on CREATE EXTENSION
   await db.execute(sql`
-    CREATE INDEX IF NOT EXISTS idx_products_name_trgm
-      ON products USING gin (name gin_trgm_ops);
-  `);
-  await db.execute(sql`
-    CREATE INDEX IF NOT EXISTS idx_products_sku_trgm
-      ON products USING gin (sku gin_trgm_ops);
-  `);
-  await db.execute(sql`
-    CREATE INDEX IF NOT EXISTS idx_products_brand_trgm
-      ON products USING gin (brand gin_trgm_ops);
-  `);
-  await db.execute(sql`
-    CREATE INDEX IF NOT EXISTS idx_product_barcodes_barcode_trgm
-      ON product_barcodes USING gin (barcode gin_trgm_ops);
+    DO $$
+    BEGIN
+      CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      CREATE INDEX IF NOT EXISTS idx_products_name_trgm
+        ON products USING gin (name gin_trgm_ops);
+      CREATE INDEX IF NOT EXISTS idx_products_sku_trgm
+        ON products USING gin (sku gin_trgm_ops);
+      CREATE INDEX IF NOT EXISTS idx_products_brand_trgm
+        ON products USING gin (brand gin_trgm_ops);
+      CREATE INDEX IF NOT EXISTS idx_product_barcodes_barcode_trgm
+        ON product_barcodes USING gin (barcode gin_trgm_ops);
+    EXCEPTION
+      WHEN insufficient_privilege OR undefined_object OR feature_not_supported THEN
+        NULL;
+    END $$;
   `);
 
   // Idempotent CHECK constraint helper statements
@@ -267,6 +302,13 @@ export async function applyDatabaseConstraintsAndViews() {
             AND status IN ('parked', 'recalled', 'cancelled')
           );
       END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_pos_cash_drops_amount_pos'
+      ) THEN
+        ALTER TABLE pos_cash_drops
+          ADD CONSTRAINT chk_pos_cash_drops_amount_pos CHECK (amount_cents >= 1);
+      END IF;
     END $$;
   `);
 
@@ -297,7 +339,9 @@ export async function applyDatabaseConstraintsAndViews() {
 }
 
 // Run directly when invoked as a standalone CLI script
-const isMain = process.argv[1]?.replace(/\\/g, "/").endsWith("/applyConstraints.ts");
+const entryPath = process.argv[1]?.replace(/\\/g, "/");
+const isMain =
+  Boolean(entryPath?.endsWith("/applyConstraints.ts") || entryPath?.endsWith("/applyConstraints.js"));
 if (isMain) {
   applyDatabaseConstraintsAndViews()
     .then(async () => {

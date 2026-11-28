@@ -319,6 +319,30 @@ def score_cashiers_robust(
     return scored
 
 
+def configure_session_timezone(conn: psycopg.Connection) -> str:
+    """Sync PostgreSQL session TimeZone to store_settings.store_timezone (fallback STORE_TIMEZONE / UTC)."""
+    fallback_tz = (os.environ.get("STORE_TIMEZONE") or "Asia/Phnom_Penh").strip() or "UTC"
+    candidate_tz = fallback_tz
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT store_timezone FROM store_settings ORDER BY updated_at DESC LIMIT 1")
+            row = cur.fetchone()
+            if row and row[0] and str(row[0]).strip():
+                candidate_tz = str(row[0]).strip()
+    except Exception:
+        candidate_tz = fallback_tz
+
+    resolved_tz = "UTC"
+    with conn.cursor() as cur:
+        for tz_try in (candidate_tz, fallback_tz, "UTC"):
+            cur.execute("SELECT name FROM pg_timezone_names WHERE name = %s LIMIT 1", (tz_try,))
+            if cur.fetchone():
+                resolved_tz = tz_try
+                break
+        cur.execute("SELECT set_config('TimeZone', %s, false)", (resolved_tz,))
+    return resolved_tz
+
+
 def run_abc_xyz_and_forecasts(
     conn: psycopg.Connection,
     supplier_lead_std: dict[str, float] | None = None,
@@ -353,25 +377,32 @@ def _run_abc_xyz_and_forecasts_impl(
             FROM products p
             LEFT JOIN stock_baselines sb ON sb.product_id = p.id
             LEFT JOIN unfolded u ON u.product_id = p.id
-            LEFT JOIN supplier_products sp ON sp.product_id = p.id AND sp.is_primary = true
+            LEFT JOIN (
+                SELECT DISTINCT ON (product_id) product_id, supplier_id, case_qty, moq_cases, lead_time_days
+                FROM supplier_products
+                ORDER BY product_id, is_primary DESC, id ASC
+            ) sp ON sp.product_id = p.id
             LEFT JOIN suppliers s ON s.id = sp.supplier_id
             WHERE p.active = true
         """)
         prod_rows = cur.fetchall()
 
         # Load last 60 COMPLETE calendar days (exclude partial CURRENT_DATE to avoid mid-day dropoff bias)
+        # Net voids and refunds against sales so ABC-XYZ revenue/profit/velocity match ledger reality
         cur.execute("""
             SELECT
                 sl.product_id::text,
                 (CURRENT_DATE - DATE(s.sold_at))::int AS day_ago,
-                SUM(sl.base_units_sold)::int AS units,
-                SUM(sl.line_total_cents - sl.tax_cents)::bigint AS net_rev,
-                SUM(sl.line_total_cents - sl.tax_cents - ROUND((sl.unit_cost_cents::numeric * sl.base_units_sold) / CASE WHEN p.unit_mode IN ('weight_g', 'volume_ml') THEN 1000.0 ELSE 1.0 END))::bigint AS profit
+                SUM(CASE WHEN s.kind = 'sale' THEN sl.base_units_sold ELSE -sl.base_units_sold END)::int AS units,
+                SUM(CASE WHEN s.kind = 'sale' THEN (sl.line_total_cents - sl.tax_cents) ELSE -(sl.line_total_cents - sl.tax_cents) END)::bigint AS net_rev,
+                SUM(CASE WHEN s.kind = 'sale'
+                    THEN (sl.line_total_cents - sl.tax_cents - ROUND((sl.unit_cost_cents::numeric * sl.base_units_sold) / CASE WHEN p.unit_mode IN ('weight_g', 'volume_ml') THEN 1000.0 ELSE 1.0 END))
+                    ELSE -(sl.line_total_cents - sl.tax_cents - ROUND((sl.unit_cost_cents::numeric * sl.base_units_sold) / CASE WHEN p.unit_mode IN ('weight_g', 'volume_ml') THEN 1000.0 ELSE 1.0 END))
+                END)::bigint AS profit
             FROM sale_lines sl
             JOIN sales s ON s.id = sl.sale_id
             JOIN products p ON p.id = sl.product_id
-            WHERE s.kind = 'sale'
-              AND s.sold_at >= CURRENT_DATE - interval '60 days'
+            WHERE s.sold_at >= CURRENT_DATE - interval '60 days'
               AND s.sold_at < CURRENT_DATE
             GROUP BY 1, 2
         """)
@@ -390,7 +421,7 @@ def _run_abc_xyz_and_forecasts_impl(
             if arr is None:
                 arr = np.zeros(HORIZON, dtype=float)
                 series_map[pid] = arr
-            arr[idx] += float(units)
+            arr[idx] = max(0.0, arr[idx] + float(units))
             rev_map[pid] += int(net_rev)
             profit_map[pid] += int(profit)
 
@@ -1183,12 +1214,15 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
         cur.execute("""
             WITH line_agg AS (
               SELECT
-                sale_id,
-                SUM(qty_packs)::int AS packs,
+                sl.sale_id,
+                SUM(sl.qty_packs)::int AS packs,
                 COUNT(*)::int AS line_count,
-                SUM(CASE WHEN pack_qty > 1 THEN 1 ELSE 0 END)::int AS multipack_lines
-              FROM sale_lines
-              GROUP BY sale_id
+                SUM(CASE WHEN sl.pack_qty > 1 THEN 1 ELSE 0 END)::int AS multipack_lines
+              FROM sale_lines sl
+              JOIN sales s_f ON s_f.id = sl.sale_id
+              WHERE s_f.sold_at >= CURRENT_DATE - interval '60 days'
+                AND s_f.sold_at < CURRENT_DATE
+              GROUP BY sl.sale_id
             ),
             base AS (
               SELECT
@@ -1216,9 +1250,9 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
               shift_key,
               COUNT(*) FILTER (WHERE kind = 'sale')::int AS sale_receipts,
               COUNT(*) FILTER (WHERE kind <> 'sale')::int AS void_refunds,
-              COALESCE(SUM(total_cents) FILTER (WHERE kind = 'sale'), 0)::bigint AS gross_cents,
-              COALESCE(SUM(total_cents - tax_cents - total_cost_cents) FILTER (WHERE kind = 'sale'), 0)::bigint AS profit_cents,
-              COALESCE(SUM(total_cents - tax_cents) FILTER (WHERE kind = 'sale'), 0)::bigint AS net_cents,
+              COALESCE(SUM(CASE WHEN kind = 'sale' THEN total_cents ELSE -total_cents END), 0)::bigint AS gross_cents,
+              COALESCE(SUM(CASE WHEN kind = 'sale' THEN (total_cents - tax_cents - total_cost_cents) ELSE -(total_cents - tax_cents - total_cost_cents) END), 0)::bigint AS profit_cents,
+              COALESCE(SUM(CASE WHEN kind = 'sale' THEN (total_cents - tax_cents) ELSE -(total_cents - tax_cents) END), 0)::bigint AS net_cents,
               COALESCE(AVG(total_cents) FILTER (WHERE kind = 'sale'), 0)::float AS avg_atv_cents,
               COALESCE(AVG(packs) FILTER (WHERE kind = 'sale'), 0)::float AS avg_packs,
               COALESCE(AVG(line_count) FILTER (WHERE kind = 'sale'), 0)::float AS avg_skus,
@@ -1241,7 +1275,7 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
                   ELSE 'evening'
                 END AS shift_key,
                 COUNT(*) FILTER (WHERE kind = 'sale')::int AS receipts,
-                COALESCE(SUM(total_cents) FILTER (WHERE kind = 'sale'), 0)::bigint AS rev_cents
+                COALESCE(SUM(CASE WHEN kind = 'sale' THEN total_cents ELSE -total_cents END), 0)::bigint AS rev_cents
               FROM sales
               WHERE sold_at >= CURRENT_DATE - interval '60 days'
                 AND sold_at < CURRENT_DATE
@@ -1285,7 +1319,7 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
               SELECT
                 EXTRACT(HOUR FROM sold_at)::int AS hr,
                 COUNT(*) FILTER (WHERE kind = 'sale')::int AS receipts,
-                COALESCE(SUM(total_cents) FILTER (WHERE kind = 'sale'), 0)::bigint AS rev_cents
+                COALESCE(SUM(CASE WHEN kind = 'sale' THEN total_cents ELSE -total_cents END), 0)::bigint AS rev_cents
               FROM sales
               WHERE sold_at >= CURRENT_DATE - interval '60 days' AND sold_at < CURRENT_DATE
               GROUP BY 1
@@ -1350,6 +1384,8 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
               SELECT product_id, GREATEST(1, COUNT(*) FILTER (WHERE is_oos = false))::float AS ok_days
               FROM hourly_stock_snapshots
               WHERE snapshot_hour = 8
+                AND snapshot_date >= CURRENT_DATE - interval '60 days'
+                AND snapshot_date < CURRENT_DATE
               GROUP BY product_id
             )
             SELECT
@@ -1372,7 +1408,11 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
             JOIN departments d ON d.id = c.department_id
             LEFT JOIN analytics_abc_xyz ax ON ax.product_id = p.id
             LEFT JOIN product_barcodes pb ON pb.product_id = p.id AND pb.is_primary = true
-            LEFT JOIN supplier_products sp ON sp.product_id = p.id AND sp.is_primary = true
+            LEFT JOIN (
+              SELECT DISTINCT ON (product_id) product_id, supplier_id
+              FROM supplier_products
+              ORDER BY product_id, is_primary DESC, id ASC
+            ) sp ON sp.product_id = p.id
             LEFT JOIN suppliers sup ON sup.id = sp.supplier_id
             LEFT JOIN morning_in_stock_vel v ON v.product_id = p.id
             LEFT JOIN in_stock_days isd ON isd.product_id = p.id
@@ -1474,7 +1514,7 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
             dtype=float,
         )
         conv_mean, conv_lo, conv_hi = bootstrap_ci(convs)
-        hrs_per_day = float(act_hrs) if act_hrs > 0 else SHIFT_HOURS[sk]
+        hrs_per_day = SHIFT_HOURS[sk]
         rev_hrs = np.array(
             [(rev_c / 100.0) / hrs_per_day for _, _, rev_c, _, _, _, _ in d_rows],
             dtype=float,
@@ -1809,11 +1849,11 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
                 ),
             )
 
-            # Evaluate active shift DiD experiments against true calendar dates from sales table
+            # Evaluate active (or unevaluated) shift DiD experiments against true calendar dates from sales table
             cur.execute("""
                 SELECT id::text, target_shift, control_shift, pre_start_date, pre_end_date, post_start_date, post_end_date
                 FROM shift_experiments
-                WHERE status = 'active'
+                WHERE status = 'active' OR results_json IS NULL
             """)
             exp_rows = cur.fetchall()
             for exp_id, t_shift, c_shift, pre_s, pre_e, post_s, post_e in exp_rows:
@@ -1825,16 +1865,16 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
                     """
                     SELECT
                         gs::date::text AS d_str,
-                        COALESCE(SUM(s.total_cents - s.tax_cents) FILTER (
-                            WHERE s.kind = 'sale'
+                        COALESCE(SUM(CASE WHEN s.kind = 'sale' THEN (s.total_cents - s.tax_cents) ELSE -(s.total_cents - s.tax_cents) END) FILTER (
+                            WHERE s.id IS NOT NULL
                               AND CASE
                                     WHEN EXTRACT(HOUR FROM s.sold_at) < 12 THEN 'morning'
                                     WHEN EXTRACT(HOUR FROM s.sold_at) < 17 THEN 'afternoon'
                                     ELSE 'evening'
                                   END = %s
                         ), 0)::bigint AS target_rev_cents,
-                        COALESCE(SUM(s.total_cents - s.tax_cents) FILTER (
-                            WHERE s.kind = 'sale'
+                        COALESCE(SUM(CASE WHEN s.kind = 'sale' THEN (s.total_cents - s.tax_cents) ELSE -(s.total_cents - s.tax_cents) END) FILTER (
+                            WHERE s.id IS NOT NULL
                               AND CASE
                                     WHEN EXTRACT(HOUR FROM s.sold_at) < 12 THEN 'morning'
                                     WHEN EXTRACT(HOUR FROM s.sold_at) < 17 THEN 'afternoon'
@@ -1843,8 +1883,8 @@ def _run_shift_diagnostics_impl(conn: psycopg.Connection) -> dict:
                         ), 0)::bigint AS control_rev_cents
                     FROM generate_series(%s::date, %s::date, interval '1 day') AS gs
                     LEFT JOIN sales s
-                      ON s.sold_at >= gs::date::timestamp
-                     AND s.sold_at < (gs::date + interval '1 day')
+                      ON s.sold_at >= gs::date::timestamptz
+                     AND s.sold_at < (gs::date + interval '1 day')::timestamptz
                     WHERE (gs::date BETWEEN %s::date AND %s::date)
                        OR (gs::date BETWEEN %s::date AND %s::date)
                     GROUP BY gs::date
@@ -1894,10 +1934,21 @@ def run_loss_prevention_anomalies(conn: psycopg.Connection) -> int:
         no_sale_map = {r[0]: int(r[1]) for r in cur.fetchall()}
 
     records = []
-    if sales_by_cashier:
+    sales_map = {
+        str(cashier): (int(total), int(voids), int(refunds))
+        for cashier, total, voids, refunds in sales_by_cashier
+    }
+    all_cashiers = sorted(set(sales_map.keys()) | set(no_sale_map.keys()))
+    if all_cashiers:
         raw_rows = [
-            (cashier, int(total), int(voids), int(refunds), no_sale_map.get(cashier, 0))
-            for cashier, total, voids, refunds in sales_by_cashier
+            (
+                cashier,
+                sales_map.get(cashier, (0, 0, 0))[0],
+                sales_map.get(cashier, (0, 0, 0))[1],
+                sales_map.get(cashier, (0, 0, 0))[2],
+                no_sale_map.get(cashier, 0),
+            )
+            for cashier in all_cashiers
         ]
         scored = score_cashiers_robust(raw_rows)
         records = [
@@ -2136,6 +2187,13 @@ def run_supplier_scorecards(conn: psycopg.Connection) -> dict[str, float]:
         sup_rows = cur.fetchall()
 
         cur.execute("""
+            WITH gl_agg AS (
+                SELECT gl.grn_id, SUM(gl.paid_cases)::int AS paid_cases
+                FROM grn_lines gl
+                JOIN goods_receipts gr_f ON gr_f.id = gl.grn_id
+                WHERE gr_f.received_at >= now() - interval '90 days'
+                GROUP BY gl.grn_id
+            )
             SELECT
                 gr.supplier_id::text,
                 GREATEST(0.2, EXTRACT(EPOCH FROM (MAX(gr.received_at) - po.created_at)) / 86400.0)::float AS lead_days,
@@ -2145,11 +2203,7 @@ def run_supplier_scorecards(conn: psycopg.Connection) -> dict[str, float]:
                 COALESCE(SUM(gr.total_invoice_cents), 0)::bigint AS inv_cost_cents
             FROM goods_receipts gr
             JOIN purchase_orders po ON po.id = gr.po_id
-            LEFT JOIN (
-                SELECT grn_id, SUM(paid_cases)::int AS paid_cases
-                FROM grn_lines
-                GROUP BY grn_id
-            ) gl_agg ON gl_agg.grn_id = gr.id
+            LEFT JOIN gl_agg ON gl_agg.grn_id = gr.id
             WHERE gr.received_at >= now() - interval '90 days'
               AND gr.po_id IS NOT NULL
             GROUP BY gr.supplier_id, gr.po_id, po.created_at, po.total_cases, po.estimated_cost_cents
@@ -2162,11 +2216,7 @@ def run_supplier_scorecards(conn: psycopg.Connection) -> dict[str, float]:
                 0::bigint AS po_cost_cents,
                 gr.total_invoice_cents::bigint AS inv_cost_cents
             FROM goods_receipts gr
-            LEFT JOIN (
-                SELECT grn_id, SUM(paid_cases)::int AS paid_cases
-                FROM grn_lines
-                GROUP BY grn_id
-            ) gl_agg ON gl_agg.grn_id = gr.id
+            LEFT JOIN gl_agg ON gl_agg.grn_id = gr.id
             WHERE gr.received_at >= now() - interval '90 days'
               AND gr.po_id IS NULL
         """)
@@ -2365,6 +2415,7 @@ def run_phantom_and_markdowns(conn: psycopg.Connection) -> tuple[int, int]:
                 LEFT JOIN analytics_abc_xyz abc ON abc.product_id = ib.product_id
                 WHERE ib.status IN ('active', 'clearance')
                   AND ib.qty_remaining > 0
+                  AND ib.best_before_date >= CURRENT_DATE
                   AND ib.best_before_date <= CURRENT_DATE + interval '21 days'
                 ORDER BY ib.best_before_date ASC
                 LIMIT 120
@@ -3014,8 +3065,10 @@ def run_pipeline() -> dict[str, object]:
         return out
 
     conn_options = f"-c statement_timeout={STATEMENT_TIMEOUT_MS} -c lock_timeout={LOCK_TIMEOUT_MS}"
-    with psycopg.connect(**pg_kwargs, connect_timeout=10, options=conn_options) as conn:  # type: ignore[arg-type]
+    with psycopg.connect(**pg_kwargs, autocommit=True, connect_timeout=10, options=conn_options) as conn:  # type: ignore[arg-type]
         try:
+            store_tz = configure_session_timezone(conn)
+            log_event("session_timezone", timezone=store_tz)
             supplier_std_map = _run_stage("supplier_scorecards", lambda: run_supplier_scorecards(conn))
             _run_stage("abc_xyz_and_forecasts", lambda: run_abc_xyz_and_forecasts(conn, supplier_std_map))
             _run_stage("market_basket", lambda: run_market_basket(conn))
@@ -3131,6 +3184,10 @@ def create_worker_server(
     run_lock = threading.Lock()
 
     class AnalyticsWorkerHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(10.0)
+            super().setup()
+
         def log_message(self, fmt: str, *args: object) -> None:
             log_event("worker_http", message=fmt % args)
 
@@ -3175,13 +3232,30 @@ def create_worker_server(
             finally:
                 run_lock.release()
 
-    return ThreadingHTTPServer((bind_host, bind_port), AnalyticsWorkerHandler), not allow_unauth_dev
+    class _ThreadedAnalyticsServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    return _ThreadedAnalyticsServer((bind_host, bind_port), AnalyticsWorkerHandler), not allow_unauth_dev
 
 
 def serve_worker(host: str | None = None, port: int | None = None) -> None:
     """Run a lightweight stdlib HTTP worker so the Node API can trigger recomputes over HTTP (H-02)."""
+    import signal
+    import threading
+
     server, auth_required = create_worker_server(host=host, port=port)
     bind_host, bind_port = server.server_address[:2]
+
+    def _handle_sigterm(_signum: int, _frame: object) -> None:
+        log_event("worker_shutdown_signal", signal="SIGTERM")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError):
+        pass
+
     log_event("worker_listen", host=bind_host, port=bind_port, auth_required=auth_required)
     try:
         server.serve_forever()

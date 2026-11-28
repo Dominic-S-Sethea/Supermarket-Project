@@ -68,16 +68,67 @@ pub fn normalize_escpos_text(input: &str) -> String {
         match c {
             '៛' => out.push_str("KHR "),
             '฿' => out.push_str("THB "),
+            '₫' => out.push_str("VND "),
+            '₱' => out.push_str("PHP "),
             '€' => out.push_str("EUR "),
             '£' => out.push_str("GBP "),
             '¥' => out.push_str("JPY "),
-            '—' | '–' => out.push('-'),
+            '—' | '–' | '·' => out.push('-'),
             '‘' | '’' => out.push('\''),
             '“' | '”' => out.push('"'),
             _ => out.push(c),
         }
     }
     out.trim().to_string()
+}
+
+/// Encode normalized text to single-byte PC858 (Code Page 858) so 80mm thermal printers
+/// never print UTF-8 multi-byte mojibake on accented Latin or unsupported Unicode characters.
+pub fn encode_cp858(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for c in input.chars() {
+        let byte = match c {
+            '\n' => 0x0A,
+            '\r' => 0x0D,
+            '\t' => 0x20,
+            ' '..='~' => c as u8,
+            '€' => 0xD5,
+            'Ç' => 0x80,
+            'ü' => 0x81,
+            'é' => 0x82,
+            'â' => 0x83,
+            'ä' => 0x84,
+            'à' => 0x85,
+            'ç' => 0x87,
+            'ê' => 0x88,
+            'ë' => 0x89,
+            'è' => 0x8A,
+            'ï' => 0x8B,
+            'î' => 0x8C,
+            'ì' => 0x8D,
+            'Ä' => 0x8E,
+            'É' => 0x90,
+            'ô' => 0x93,
+            'ö' => 0x94,
+            'ò' => 0x95,
+            'û' => 0x96,
+            'ù' => 0x97,
+            'Ö' => 0x99,
+            'Ü' => 0x9A,
+            '£' => 0x9C,
+            'á' => 0xA0,
+            'í' => 0xA1,
+            'ó' => 0xA2,
+            'ú' => 0xA3,
+            'ñ' => 0xA4,
+            'Ñ' => 0xA5,
+            '°' => 0xF8,
+            _ if c.is_control() => b' ',
+            _ => b'?',
+        };
+        out.push(byte);
+    }
+    out
 }
 
 fn is_combining_mark(c: char) -> bool {
@@ -135,7 +186,10 @@ pub fn truncate_display_width(input: &str, max_cols: usize) -> String {
 }
 
 fn format_receipt_row(left: &str, right: &str, total_cols: usize) -> String {
-    let clean_right = normalize_escpos_text(right);
+    let clean_right = truncate_display_width(
+        &normalize_escpos_text(right),
+        total_cols.saturating_sub(2),
+    );
     let right_cols: usize = clean_right.chars().map(char_display_width).sum();
     let max_left_cols = total_cols.saturating_sub(right_cols + 1);
     let trimmed_left = truncate_display_width(&normalize_escpos_text(left), max_left_cols);
@@ -203,19 +257,29 @@ pub fn build_escpos_receipt(receipt: &ReceiptPayload) -> Vec<u8> {
     buf.extend_from_slice(SELECT_CODEPAGE_PC858);
     buf.extend_from_slice(ALIGN_CENTER);
     buf.extend_from_slice(BOLD_ON);
-    buf.extend_from_slice(format!("{}\n", normalize_escpos_text(&receipt.store_name)).as_bytes());
+    buf.extend_from_slice(&encode_cp858(&format!(
+        "{}\n",
+        truncate_display_width(&normalize_escpos_text(&receipt.store_name), 48)
+    )));
     buf.extend_from_slice(BOLD_OFF);
-    buf.extend_from_slice(
-        format!("Receipt: {}\n", normalize_escpos_text(&receipt.receipt_no)).as_bytes(),
-    );
-    buf.extend_from_slice(
-        format!(
-            "{} | {}\n",
-            normalize_escpos_text(&receipt.timestamp),
-            normalize_escpos_text(&receipt.cashier)
+    buf.extend_from_slice(&encode_cp858(&format!(
+        "{}\n",
+        truncate_display_width(
+            &format!("Receipt: {}", normalize_escpos_text(&receipt.receipt_no)),
+            48
         )
-        .as_bytes(),
-    );
+    )));
+    buf.extend_from_slice(&encode_cp858(&format!(
+        "{}\n",
+        truncate_display_width(
+            &format!(
+                "{} | {}",
+                normalize_escpos_text(&receipt.timestamp),
+                normalize_escpos_text(&receipt.cashier)
+            ),
+            48
+        )
+    )));
     buf.extend_from_slice(b"------------------------------------------------\n");
     buf.extend_from_slice(ALIGN_LEFT);
 
@@ -227,24 +291,32 @@ pub fn build_escpos_receipt(receipt: &ReceiptPayload) -> Vec<u8> {
             normalize_escpos_text(&line.pack_label)
         );
         let row = format_receipt_row(&label, &line.total_formatted, 48);
-        buf.extend_from_slice(row.as_bytes());
+        buf.extend_from_slice(&encode_cp858(&row));
     }
 
     buf.extend_from_slice(b"------------------------------------------------\n");
-    buf.extend_from_slice(
-        format_receipt_row("Promotions / Discount:", &receipt.discount_formatted, 48).as_bytes(),
-    );
-    buf.extend_from_slice(
-        format_receipt_row("Included Tax:", &receipt.tax_formatted, 48).as_bytes(),
-    );
+    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "Promotions / Discount:",
+        &receipt.discount_formatted,
+        48,
+    )));
+    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "Included Tax:",
+        &receipt.tax_formatted,
+        48,
+    )));
     buf.extend_from_slice(BOLD_ON);
-    buf.extend_from_slice(
-        format_receipt_row("TOTAL:", &receipt.total_formatted, 48).as_bytes(),
-    );
+    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "TOTAL:",
+        &receipt.total_formatted,
+        48,
+    )));
     buf.extend_from_slice(BOLD_OFF);
-    buf.extend_from_slice(
-        format_receipt_row("Tender:", &receipt.payment_method, 48).as_bytes(),
-    );
+    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "Tender:",
+        &receipt.payment_method,
+        48,
+    )));
     buf.extend_from_slice(b"\n");
     buf.extend_from_slice(ALIGN_CENTER);
     buf.extend_from_slice(b"Thank you for shopping with us!\n\n\n");
@@ -372,9 +444,12 @@ mod tests {
     #[test]
     fn normalizes_sea_currency_and_handles_display_width_truncation() {
         assert_eq!(normalize_escpos_text("Total ៛40,000 / ฿120"), "Total KHR 40,000 / THB 120");
+        assert_eq!(normalize_escpos_text("₫50,000 · ₱250"), "VND 50,000 - PHP 250");
         assert_eq!(truncate_display_width("ABC中DEF", 5), "ABC中");
         let row = format_receipt_row("1x 中文字母测试商品", "$12.50", 48);
         assert!(row.ends_with("$12.50\n"));
         assert!(row.contains("1x"));
+        let cp_bytes = encode_cp858("Café 20°");
+        assert_eq!(cp_bytes, vec![b'C', b'a', b'f', 0x82, b' ', b'2', b'0', 0xF8]);
     }
 }

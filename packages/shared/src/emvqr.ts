@@ -80,15 +80,16 @@ function sanitizeAscii(input: string, maxLen: number): string {
     .slice(0, maxLen);
 }
 
-/** Encode a single EMVCo TLV object: 2-digit ID + 2-digit byte length + value. */
+/** Encode a single EMVCo TLV object: 2-digit ID + 2-digit UTF-8 byte length + value. */
 export function encodeTlv(tag: string, value: string): string {
   if (!/^\d{2}$/.test(tag)) {
     throw new Error(`Invalid EMVCo tag "${tag}" (expected 2 digits).`);
   }
-  if (value.length > 99) {
-    throw new Error(`EMVCo tag ${tag} value exceeds 99 characters (${value.length}).`);
+  const byteLen = toUtf8Bytes(value).length;
+  if (byteLen > 99) {
+    throw new Error(`EMVCo tag ${tag} value exceeds 99 bytes (${byteLen}).`);
   }
-  return `${tag}${String(value.length).padStart(2, "0")}${value}`;
+  return `${tag}${String(byteLen).padStart(2, "0")}${value}`;
 }
 
 export function decodeTlvMap(raw: string): Record<string, string> | null {
@@ -149,10 +150,24 @@ export function buildKhqrPayload(input: KhqrInput): EmvQrBuildResult {
   const accountId = sanitizeAscii(input.accountId, 32);
 
   const isMerchant = Boolean(input.merchantId && input.merchantId.trim().length > 0);
-  const merchantAccountSub =
-    encodeTlv("00", accountId) +
-    (isMerchant ? encodeTlv("01", sanitizeAscii(input.merchantId!, 32)) : "") +
-    (input.acquiringBank ? encodeTlv("02", sanitizeAscii(input.acquiringBank, 32)) : "");
+  const sub00 = encodeTlv("00", accountId);
+  let remainingBudget = 99 - sub00.length;
+  let sub01 = "";
+  if (isMerchant && remainingBudget > 4) {
+    const cleanMerchId = sanitizeAscii(input.merchantId!, Math.min(32, remainingBudget - 4));
+    if (cleanMerchId.length > 0) {
+      sub01 = encodeTlv("01", cleanMerchId);
+      remainingBudget -= sub01.length;
+    }
+  }
+  let sub02 = "";
+  if (input.acquiringBank && remainingBudget > 4) {
+    const cleanBank = sanitizeAscii(input.acquiringBank, Math.min(32, remainingBudget - 4));
+    if (cleanBank.length > 0) {
+      sub02 = encodeTlv("02", cleanBank);
+    }
+  }
+  const merchantAccountSub = sub00 + sub01 + sub02;
 
   const additionalData =
     encodeTlv("01", billReference) + (terminalLabel ? encodeTlv("07", terminalLabel) : "");

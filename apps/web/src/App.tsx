@@ -124,6 +124,11 @@ export function App() {
     metaAbortRef.current = null;
     void clearPosCache();
     clearCfdState();
+    try {
+      window.localStorage.removeItem("supermarket_os_local_parked_baskets_v1");
+    } catch {
+      // ignore storage errors
+    }
     setMeta({ departments: [], suppliers: [] });
     setAlertCounts({ margin: 0, expiry: 0 });
     setCopilotInitialPrompt(null);
@@ -262,11 +267,26 @@ export function App() {
     return undefined;
   }, []);
 
-  // Keep collapsed mobile drawer non-focusable & hidden from assistive technology
+  const mainContentRef = useRef<HTMLElement>(null);
+  const mobileTopbarRef = useRef<HTMLElement>(null);
+
+  // Keep collapsed mobile drawer non-focusable, and mark background header/main inert while mobile drawer is open (FE-16)
   useEffect(() => {
     const el = sidebarRef.current as (HTMLElement & { inert?: boolean }) | null;
-    if (!el) return;
-    el.inert = isMobileViewport && !mobileNavOpen;
+    if (el) el.inert = isMobileViewport && !mobileNavOpen;
+    const bgInert = isMobileViewport && mobileNavOpen;
+    const mainEl = mainContentRef.current as (HTMLElement & { inert?: boolean }) | null;
+    const hdrEl = mobileTopbarRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (mainEl) {
+      mainEl.inert = bgInert;
+      if (bgInert) mainEl.setAttribute("aria-hidden", "true");
+      else mainEl.removeAttribute("aria-hidden");
+    }
+    if (hdrEl) {
+      hdrEl.inert = bgInert;
+      if (bgInert) hdrEl.setAttribute("aria-hidden", "true");
+      else hdrEl.removeAttribute("aria-hidden");
+    }
   }, [isMobileViewport, mobileNavOpen, user]);
 
   // Close mobile navigation drawer on Escape, trap Tab focus while open, and restore trigger focus on close
@@ -300,7 +320,10 @@ export function App() {
           container.querySelectorAll<HTMLElement>(
             'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
           )
-        ).filter((node) => node.offsetParent !== null || getComputedStyle(node).visibility !== "hidden");
+        ).filter((node) => {
+          const style = getComputedStyle(node);
+          return node.offsetParent !== null && style.visibility !== "hidden" && style.display !== "none";
+        });
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -421,7 +444,7 @@ export function App() {
   return (
     <div className={`app-shell ${canUseAi && copilotOpen ? "copilot-docked" : ""}`}>
       {/* Compact mobile top navigation bar (<= 820px) */}
-      <header className="mobile-topbar">
+      <header ref={mobileTopbarRef} className="mobile-topbar">
         <button
           ref={mobileToggleRef}
           id="mobile-nav-toggle-btn"
@@ -492,6 +515,8 @@ export function App() {
         ref={sidebarRef}
         id="primary-sidebar"
         className={`sidebar ${mobileNavOpen ? "mobile-open" : ""}`}
+        role={isMobileViewport && mobileNavOpen ? "dialog" : undefined}
+        aria-modal={isMobileViewport && mobileNavOpen ? true : undefined}
         aria-label="Primary navigation"
       >
         <div className="brand-lockup">
@@ -631,10 +656,10 @@ export function App() {
         </div>
       </aside>
 
-      <main className="main-content">
-        <ErrorBoundary key={activeTab} scope={TAB_LABELS[activeTab]}>
-          <Suspense fallback={<div className="panel">Loading SupermarketOS module...</div>}>
-            {activeTab !== "pos" && (
+      <main ref={mainContentRef} className="main-content">
+        {activeTab !== "pos" && (
+          <ErrorBoundary key={activeTab} scope={TAB_LABELS[activeTab]}>
+            <Suspense fallback={<div className="panel">Loading SupermarketOS module...</div>}>
               <div key={activeTab} className="view-stage">
                 {activeTab === "overview" && (
                   <OverviewView
@@ -693,10 +718,14 @@ export function App() {
                   />
                 )}
               </div>
-            )}
-            {/* Keep PosTerminalView mounted across tab switches so active basket & offline state persist;
-                refreshTick reloads catalog/promos in place without losing the active cart (H-17) */}
-            {allowedTabs.includes("pos") && (
+            </Suspense>
+          </ErrorBoundary>
+        )}
+        {/* Keep PosTerminalView mounted inside its OWN stable ErrorBoundary across tab switches so
+            active basket, loyalty member, coupon & offline state NEVER wipe on tab change (FE-01, H-17) */}
+        {allowedTabs.includes("pos") && (
+          <ErrorBoundary scope={TAB_LABELS.pos}>
+            <Suspense fallback={<div className="panel">Loading Offline-First POS...</div>}>
               <div style={{ display: activeTab === "pos" ? "block" : "none" }}>
                 <PosTerminalView
                   cashierUserId={user.id}
@@ -706,9 +735,9 @@ export function App() {
                   catalogRefreshTick={refreshTick + posCatalogTick}
                 />
               </div>
-            )}
-          </Suspense>
-        </ErrorBoundary>
+            </Suspense>
+          </ErrorBoundary>
+        )}
       </main>
 
       {canUseAi && (

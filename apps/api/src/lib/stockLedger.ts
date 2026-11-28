@@ -1,6 +1,6 @@
 import { and, asc, eq, gt, sql } from "drizzle-orm";
 import type { db as dbClient } from "../db/index.js";
-import { inventoryBatches } from "../db/index.js";
+import { inventoryBatches, promotions } from "../db/index.js";
 
 type DbOrTx = Pick<typeof dbClient, "execute" | "select" | "update" | "insert">;
 
@@ -104,6 +104,50 @@ export interface FefoAllocationResult {
 }
 
 /**
+ * Deactivate active clearance promotions targeting any of `productIds` once no remaining
+ * clearance batch with qty_remaining > 0 exists for that product (prevents clearance pricing
+ * from leaking onto fresh stock after batch depletion or write-off).
+ */
+export async function deactivateClearancePromosIfExhaustedTx(
+  tx: DbOrTx,
+  productIds: string[]
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(productIds));
+  if (uniqueIds.length === 0) return 0;
+
+  let deactivated = 0;
+  for (const pid of uniqueIds) {
+    const [remainingClearance] = await tx
+      .select({ id: inventoryBatches.id })
+      .from(inventoryBatches)
+      .where(
+        and(
+          eq(inventoryBatches.productId, pid),
+          eq(inventoryBatches.status, "clearance"),
+          gt(inventoryBatches.qtyRemaining, 0)
+        )
+      )
+      .limit(1);
+
+    if (!remainingClearance) {
+      const updated = await tx
+        .update(promotions)
+        .set({ active: false })
+        .where(
+          and(
+            eq(promotions.active, true),
+            eq(promotions.promoType, "clearance"),
+            sql`(${promotions.rulesJson} -> 'productIds') ? ${pid}`
+          )
+        )
+        .returning({ id: promotions.id });
+      deactivated += updated.length;
+    }
+  }
+  return deactivated;
+}
+
+/**
  * Lock and deplete active/clearance FEFO inventory_batches in ascending bestBeforeDate + id order.
  */
 export async function depleteFefoBatchesTx(
@@ -128,6 +172,7 @@ export async function depleteFefoBatchesTx(
     .orderBy(asc(inventoryBatches.bestBeforeDate), asc(inventoryBatches.id))
     .for("update");
 
+  let anyClearanceDepleted = false;
   for (const batch of fefoBatches) {
     if (remaining <= 0) break;
     const take = Math.min(remaining, batch.qtyRemaining);
@@ -140,12 +185,18 @@ export async function depleteFefoBatchesTx(
       })
       .where(eq(inventoryBatches.id, batch.id));
 
+    const depletedClearance = batch.status === "clearance" && nextQty === 0;
+    if (depletedClearance) anyClearanceDepleted = true;
     allocations.push({
       batchId: batch.id,
       qty: take,
-      depletedClearance: batch.status === "clearance" && nextQty === 0,
+      depletedClearance,
     });
     remaining -= take;
+  }
+
+  if (anyClearanceDepleted) {
+    await deactivateClearancePromosIfExhaustedTx(tx, [productId]);
   }
 
   return { allocations, unbatchedRemainder: remaining };

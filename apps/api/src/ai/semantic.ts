@@ -202,16 +202,30 @@ async function _syncProductEmbeddingsImpl(force = false): Promise<{
     try {
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY!.trim() });
       const BATCH = 100;
+      const syncDeadlineMs = Date.now() + Math.max(60_000, env.geminiTimeoutMs * 2);
       for (let i = 0; i < toEmbed.length; i += BATCH) {
+        const remainingMs = syncDeadlineMs - Date.now();
+        if (remainingMs <= 1_000) {
+          throw new Error("Embedding sync total deadline exceeded");
+        }
+        const batchTimeoutMs = Math.min(env.geminiTimeoutMs, remainingMs);
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), batchTimeoutMs);
         const slice = toEmbed.slice(i, i + BATCH);
-        const resp = await raceWithTimeoutAndAbort(
-          ai.models.embedContent({
-            model: embedModel,
-            contents: slice.map((s) => s.descriptor),
-            config: { outputDimensionality: DIM },
-          }),
-          env.geminiTimeoutMs
-        );
+        let resp;
+        try {
+          resp = await raceWithTimeoutAndAbort(
+            ai.models.embedContent({
+              model: embedModel,
+              contents: slice.map((s) => s.descriptor),
+              config: { outputDimensionality: DIM, abortSignal: ac.signal },
+            }),
+            batchTimeoutMs,
+            ac.signal
+          );
+        } finally {
+          clearTimeout(timer);
+        }
         const embs = resp.embeddings ?? [];
         for (let j = 0; j < slice.length; j++) {
           const item = slice[j];
@@ -362,14 +376,22 @@ export async function semanticSearchProducts(query: string, limit = 30) {
   if (storedModel === env.geminiEmbedModel && isGeminiConfigured()) {
     try {
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY!.trim() });
-      const resp = await raceWithTimeoutAndAbort(
-        ai.models.embedContent({
-          model: env.geminiEmbedModel,
-          contents: [query],
-          config: { outputDimensionality: DIM },
-        }),
-        env.geminiTimeoutMs
-      );
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), env.geminiTimeoutMs);
+      let resp;
+      try {
+        resp = await raceWithTimeoutAndAbort(
+          ai.models.embedContent({
+            model: env.geminiEmbedModel,
+            contents: [query],
+            config: { outputDimensionality: DIM, abortSignal: ac.signal },
+          }),
+          env.geminiTimeoutMs,
+          ac.signal
+        );
+      } finally {
+        clearTimeout(timer);
+      }
       const raw = resp.embeddings?.[0]?.values ?? embedTextLocal(query);
       const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1;
       queryVec = raw.map((v) => v / norm);
@@ -531,14 +553,22 @@ export async function semanticMatchDescriptionsBatch(
       const BATCH = 100;
       for (let i = 0; i < unique.length; i += BATCH) {
         const slice = unique.slice(i, i + BATCH);
-        const resp = await raceWithTimeoutAndAbort(
-          ai.models.embedContent({
-            model: env.geminiEmbedModel,
-            contents: slice,
-            config: { outputDimensionality: DIM },
-          }),
-          env.geminiTimeoutMs
-        );
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), env.geminiTimeoutMs);
+        let resp;
+        try {
+          resp = await raceWithTimeoutAndAbort(
+            ai.models.embedContent({
+              model: env.geminiEmbedModel,
+              contents: slice,
+              config: { outputDimensionality: DIM, abortSignal: ac.signal },
+            }),
+            env.geminiTimeoutMs,
+            ac.signal
+          );
+        } finally {
+          clearTimeout(timer);
+        }
         const embs = resp.embeddings ?? [];
         for (let j = 0; j < slice.length; j++) {
           const raw = embs[j]?.values ?? embedTextLocal(slice[j]);

@@ -1,21 +1,34 @@
 import type { FastifyInstance } from "fastify";
-import { CreateUserSchema, UpdateStoreSettingsSchema, UpdateUserSchema } from "@supermarket/shared";
-import { and, desc, eq, gt, ilike, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import {
+  CreateUserSchema,
+  PRIVILEGED_ROLES,
+  UpdateStoreSettingsSchema,
+  UpdateUserSchema,
+  type UserRole,
+  validateCredentialStrength,
+} from "@supermarket/shared";
+import { and, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getPgErrorCode } from "../app.js";
 import { env } from "../config/env.js";
 import {
+  aiBriefings,
+  aiConversations,
   aiMessages,
   analyticsPipelineRuns,
   auditLogs,
   customers,
   db,
   parkedBaskets,
+  paymentIntents,
   posShifts,
   storeSettings,
+  supervisorOverrides,
+  targetedCoupons,
   userSessions,
   users,
 } from "../db/index.js";
+import { escapeLikePattern } from "../lib/helpers.js";
 import { hashPin, requireAuth, requireRole } from "../plugins/auth.js";
 import { createRateLimiter, unlockUserLogin } from "../plugins/security.js";
 import { getOrCreateStoreSettings } from "../services/payments.js";
@@ -148,7 +161,6 @@ export async function adminRoutes(app: FastifyInstance) {
       }
 
       const pinHash = data.pin !== undefined ? await hashPin(data.pin) : undefined;
-      const { validateCredentialStrength } = await import("@supermarket/shared");
       const actor = req.authUser!;
 
       const txResult = await db.transaction(async (tx) => {
@@ -159,7 +171,16 @@ export async function adminRoutes(app: FastifyInstance) {
           .for("update");
         if (!lockedTarget) return { status: 404 as const, error: "Staff user not found." };
 
-        const nextRole = (data.role ?? lockedTarget.role) as import("@supermarket/shared").UserRole;
+        const currentRole = lockedTarget.role as UserRole;
+        const nextRole = (data.role ?? lockedTarget.role) as UserRole;
+        const promotingToPrivileged =
+          !PRIVILEGED_ROLES.has(currentRole) && PRIVILEGED_ROLES.has(nextRole);
+        if (promotingToPrivileged && data.pin === undefined) {
+          return {
+            status: 400 as const,
+            error: `Promoting a user to privileged role "${nextRole}" requires setting a new credential of at least 8 characters.`,
+          };
+        }
         if (data.pin !== undefined) {
           const credErr = validateCredentialStrength(data.pin, nextRole);
           if (credErr) return { status: 400 as const, error: credErr };
@@ -349,14 +370,16 @@ export async function adminRoutes(app: FastifyInstance) {
       const offset = (page - 1) * pageSize;
 
       const conditions = [];
-      if (q.actor?.trim()) conditions.push(ilike(auditLogs.actor, `%${q.actor.trim().slice(0, 120)}%`));
+      if (q.actor?.trim()) {
+        conditions.push(ilike(auditLogs.actor, `%${escapeLikePattern(q.actor.trim().slice(0, 120))}%`));
+      }
       if (q.action?.trim() && q.action !== "all") conditions.push(eq(auditLogs.action, q.action.trim().slice(0, 80)));
       if (q.entityType?.trim() && q.entityType !== "all") {
         conditions.push(eq(auditLogs.entityType, q.entityType.trim().slice(0, 80)));
       }
       const cleanSearch = q.search?.trim().slice(0, 120) ?? "";
       if (cleanSearch) {
-        const pat = `%${cleanSearch}%`;
+        const pat = `%${escapeLikePattern(cleanSearch)}%`;
         conditions.push(
           or(
             ilike(auditLogs.actor, pat),
@@ -509,6 +532,14 @@ export async function adminRoutes(app: FastifyInstance) {
 
       const existing = await getOrCreateStoreSettings();
       const ownerOnlySettlementFields = new Set([
+        "taxId",
+        "primaryCurrency",
+        "secondaryCurrency",
+        "secondaryFxRate",
+        "secondaryRoundingStep",
+        "railFxRatesJson",
+        "defaultQrRail",
+        "storeTimezone",
         "paymentProvider",
         "khqrAccountId",
         "khqrMerchantId",
@@ -524,7 +555,8 @@ export async function adminRoutes(app: FastifyInstance) {
         updatedKeys.some((k) => ownerOnlySettlementFields.has(String(k)))
       ) {
         return reply.status(403).send({
-          error: "Only the Store Owner can modify payment settlement accounts or fiscal providers.",
+          error:
+            "Only the Store Owner can modify payment settlement accounts, currency/FX rates, timezone, tax ID, or fiscal providers.",
         });
       }
 
@@ -591,6 +623,7 @@ export async function adminRoutes(app: FastifyInstance) {
             fullName: "Anonymized Customer",
             phone: `ANON-${id}`,
             email: null,
+            pointsBalance: 0,
           })
           .where(eq(customers.id, id))
           .returning({
@@ -602,10 +635,23 @@ export async function adminRoutes(app: FastifyInstance) {
             rfmSegment: customers.rfmSegment,
           });
 
+        // Scrub PII from parked baskets, unlink/expire unredeemed targeted coupons, and redact historical customer_enroll audit PII (SEC-03)
         await tx
           .update(parkedBaskets)
-          .set({ customerLabel: null })
+          .set({ customerLabel: null, note: null, customerId: null })
           .where(eq(parkedBaskets.customerId, id));
+
+        await tx
+          .update(targetedCoupons)
+          .set({ customerId: null, validFrom: new Date(0), validUntil: new Date(0) })
+          .where(and(eq(targetedCoupons.customerId, id), isNull(targetedCoupons.redeemedSaleId)));
+
+        await tx
+          .update(auditLogs)
+          .set({
+            detailsJson: sql`COALESCE(${auditLogs.detailsJson}, '{}'::jsonb) - 'phone' - 'fullName' - 'email' || jsonb_build_object('piiScrubbed', true)`,
+          })
+          .where(and(eq(auditLogs.entityType, "customer"), eq(auditLogs.entityId, id)));
 
         await tx.insert(auditLogs).values({
           actor: req.authUser!.fullName,
@@ -664,6 +710,53 @@ export async function adminRoutes(app: FastifyInstance) {
           )
           .returning({ id: aiMessages.id });
 
+        const deletedConvs = await tx
+          .delete(aiConversations)
+          .where(
+            and(
+              lt(aiConversations.updatedAt, aiMsgCutoff),
+              sql`NOT EXISTS (SELECT 1 FROM ai_messages m WHERE m.conversation_id = ${aiConversations.id})`,
+              sql`NOT EXISTS (SELECT 1 FROM ai_proposed_actions a WHERE a.conversation_id = ${aiConversations.id})`
+            )
+          )
+          .returning({ id: aiConversations.id });
+
+        const deletedBriefings = await tx
+          .delete(aiBriefings)
+          .where(lt(aiBriefings.generatedAt, aiMsgCutoff))
+          .returning({ id: aiBriefings.id });
+
+        const deletedOverrides = await tx
+          .delete(supervisorOverrides)
+          .where(
+            and(
+              lt(supervisorOverrides.expiresAt, sessionCutoff),
+              isNull(supervisorOverrides.consumedBySaleId)
+            )
+          )
+          .returning({ id: supervisorOverrides.id });
+
+        const deletedIntents = await tx
+          .delete(paymentIntents)
+          .where(
+            and(
+              lt(paymentIntents.createdAt, sessionCutoff),
+              isNull(paymentIntents.saleId),
+              inArray(paymentIntents.status, ["expired", "cancelled", "failed"])
+            )
+          )
+          .returning({ id: paymentIntents.id });
+
+        const deletedParked = await tx
+          .delete(parkedBaskets)
+          .where(
+            and(
+              lt(parkedBaskets.parkedAt, sessionCutoff),
+              inArray(parkedBaskets.status, ["recalled", "cancelled"])
+            )
+          )
+          .returning({ id: parkedBaskets.id });
+
         await tx.insert(auditLogs).values({
           actor: req.authUser!.fullName,
           actorUserId: req.authUser!.id,
@@ -675,12 +768,22 @@ export async function adminRoutes(app: FastifyInstance) {
             aiMessageRetentionDays,
             deletedSessions: deletedSess.length,
             deletedAiMessages: deletedMsgs.length,
+            deletedAiConversations: deletedConvs.length,
+            deletedAiBriefings: deletedBriefings.length,
+            deletedSupervisorOverrides: deletedOverrides.length,
+            deletedPaymentIntents: deletedIntents.length,
+            deletedParkedBaskets: deletedParked.length,
           },
         });
 
         return {
           deletedSessions: deletedSess.length,
           deletedAiMessages: deletedMsgs.length,
+          deletedAiConversations: deletedConvs.length,
+          deletedAiBriefings: deletedBriefings.length,
+          deletedSupervisorOverrides: deletedOverrides.length,
+          deletedPaymentIntents: deletedIntents.length,
+          deletedParkedBaskets: deletedParked.length,
         };
       });
 

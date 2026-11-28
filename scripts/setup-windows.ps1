@@ -17,7 +17,18 @@ try {
   Write-Host "=== 3. Starting PostgreSQL 16 via Docker Desktop ===" -ForegroundColor Cyan
   pnpm.cmd db:up
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  Start-Sleep -Seconds 4
+  $pgReady = $false
+  for ($i = 0; $i -lt 30; $i++) {
+    docker exec supermarket-os-postgres pg_isready -U supermarket -d supermarket_os 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+      $pgReady = $true
+      break
+    }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $pgReady) {
+    throw "PostgreSQL container did not become ready within 30 seconds."
+  }
 
   Write-Host "=== 4. Running versioned Drizzle migrations & seeding 3,120 SKUs ===" -ForegroundColor Cyan
   pnpm.cmd db:migrate

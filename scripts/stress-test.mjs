@@ -62,6 +62,7 @@ function buildSalePayload({ product, barcode, taxRate, couponCode = null, coupon
   const saleId = crypto.randomUUID();
   const unitPrice = Number(barcode.sellPriceCents);
   const unitCost = Number(product.avgCostCents);
+  assert.ok(Number.isInteger(unitCost) && unitCost >= 0, "hotProduct.avgCostCents must be a valid non-negative integer");
   const lineDiscount = Math.min(unitPrice, couponDiscountCents);
   const discountedGross = unitPrice - lineDiscount;
   const taxCents = computeLineTaxCents(discountedGross, taxRate.rateBp, taxRate.isInclusive);
@@ -102,6 +103,13 @@ function buildSalePayload({ product, barcode, taxRate, couponCode = null, coupon
 }
 
 async function main() {
+  const parsedDb = new URL(DATABASE_URL);
+  const isLoopbackDb = ["127.0.0.1", "localhost", "::1"].includes(parsedDb.hostname);
+  if (!isLoopbackDb && process.env.ALLOW_STRESS_ON_DB !== "true") {
+    throw new Error(
+      `Refusing to run destructive stress harness against non-local database host "${parsedDb.hostname}". Set ALLOW_STRESS_ON_DB=true only for an isolated staging database.`
+    );
+  }
   const pool = new Pool({ connectionString: DATABASE_URL, max: 10 });
   const stressNodeEnv = process.env.STRESS_NODE_ENV ?? "production";
   const stressAuthSecret =
@@ -148,17 +156,36 @@ async function main() {
       "Content-Type": "application/json",
     };
 
-    // Bootstrap catalog & choose a clean single-unit non-age-restricted SKU
+    // Bootstrap catalog & choose a clean single-unit non-age-restricted SKU; fetch avg_cost_cents directly from PG
+    // (POS bootstrap intentionally omits wholesale avgCostCents)
     const bootRes = await fetch(`${BASE_URL}/api/pos/bootstrap`, { headers: authHeaders });
     assert.equal(bootRes.status, 200, "POS bootstrap must succeed");
     const boot = await bootRes.json();
     const taxById = new Map(boot.taxRates.map((t) => [t.id, t]));
-    const primarySingleBarcode = boot.barcodes.find(
-      (b) => b.isPrimary && b.packQty === 1 && Number(b.sellPriceCents) >= 300
+    const prodById = new Map(boot.products.map((p) => [p.id, p]));
+    const primarySingleBarcode = boot.barcodes.find((b) => {
+      const p = prodById.get(b.productId);
+      return (
+        b.isPrimary &&
+        b.packQty === 1 &&
+        Number(b.sellPriceCents) >= 300 &&
+        p &&
+        (p.unitMode ?? "each") === "each" &&
+        !p.recalled
+      );
+    });
+    assert.ok(primarySingleBarcode, "Expected at least one primary single-unit non-recalled barcode >= $3.00");
+    const bootHotProduct = prodById.get(primarySingleBarcode.productId);
+    assert.ok(bootHotProduct, "Expected hotProduct matching primary barcode");
+    const costRow = await pool.query(
+      "SELECT avg_cost_cents FROM products WHERE id = $1 AND active = true AND recalled = false",
+      [bootHotProduct.id]
     );
-    assert.ok(primarySingleBarcode, "Expected at least one primary single-unit barcode >= $3.00");
-    const hotProduct = boot.products.find((p) => p.id === primarySingleBarcode.productId);
-    assert.ok(hotProduct, "Expected hotProduct matching primary barcode");
+    assert.equal(costRow.rows.length, 1, "Expected active non-recalled hotProduct row in PostgreSQL");
+    const hotProduct = {
+      ...bootHotProduct,
+      avgCostCents: Number(costRow.rows[0].avg_cost_cents),
+    };
     const hotTax = taxById.get(hotProduct.taxRateId) ?? { rateBp: 0, isInclusive: true };
 
     // Snapshot original FEFO batches for hotProduct so we can restore 100% cleanly
@@ -168,10 +195,10 @@ async function main() {
     );
     originalBatchesSnapshot = snapRes.rows;
 
-    // Insert earliest FEFO batch with qty_remaining = 35 so 40 concurrent 1-unit sales exhaust it cleanly
+    // Insert earliest non-expired FEFO batch with qty_remaining = 35 so 40 concurrent 1-unit sales exhaust it cleanly
     const batchInsert = await pool.query(
       `INSERT INTO inventory_batches (product_id, lot_code, best_before_date, qty_received, qty_remaining, unit_cost_cents, status)
-       VALUES ($1, $2, '2020-01-01', 35, 35, $3, 'active')
+       VALUES ($1, $2, CURRENT_DATE + interval '1 day', 35, 35, $3, 'active')
        RETURNING id`,
       [hotProduct.id, `STRESS-LOT-${Date.now()}`, hotProduct.avgCostCents]
     );

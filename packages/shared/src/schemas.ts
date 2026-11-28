@@ -96,21 +96,22 @@ export const PosSaleUploadSchema = z.object({
       z.object({
         id: z.string().uuid(),
         productId: z.string().uuid(),
-        scannedBarcode: z.string().min(1),
-        packLabel: z.string().min(1),
-        packQty: z.number().int().min(1),
-        qtyPacks: z.number().int().min(1),
+        scannedBarcode: z.string().min(1).max(64),
+        packLabel: z.string().min(1).max(64),
+        packQty: z.number().int().min(1).max(100_000),
+        qtyPacks: z.number().int().min(1).max(100_000),
         weightGrams: z.number().int().min(1).max(500_000).nullable().optional(),
         tareGrams: z.number().int().min(0).max(50_000).nullable().optional(),
-        unitPriceCents: z.number().int().min(0),
-        unitCostCents: z.number().int().min(0).optional().default(0),
-        discountCents: z.number().int().min(0),
-        taxRateBp: z.number().int().min(0),
-        taxCents: z.number().int().min(0),
-        lineTotalCents: z.number().int().min(0),
+        unitPriceCents: z.number().int().min(0).max(100_000_000),
+        unitCostCents: z.number().int().min(0).max(100_000_000).optional().default(0),
+        discountCents: z.number().int().min(0).max(100_000_000),
+        taxRateBp: z.number().int().min(0).max(10_000),
+        taxCents: z.number().int().min(0).max(100_000_000),
+        lineTotalCents: z.number().int().min(0).max(100_000_000),
       })
     )
-    .min(1),
+    .min(1)
+    .max(500),
   payments: z
     .array(
       z.object({
@@ -126,17 +127,18 @@ export const PosSaleUploadSchema = z.object({
           "store_credit",
           "loyalty_points",
         ]),
-        amountCents: z.number().int().min(0),
-        tenderedCents: z.number().int().min(0).optional(),
-        changeCents: z.number().int().min(0).optional(),
+        amountCents: z.number().int().min(0).max(100_000_000),
+        tenderedCents: z.number().int().min(0).max(100_000_000).optional(),
+        changeCents: z.number().int().min(0).max(100_000_000).optional(),
         externalRef: z.string().trim().max(120).nullable().optional(),
         paymentIntentId: z.string().uuid().nullable().optional(),
         currencyCode: z.string().trim().min(3).max(3).optional(),
-        foreignAmount: z.number().int().min(0).nullable().optional(),
-        fxRateUsed: z.number().positive().nullable().optional(),
+        foreignAmount: z.number().int().min(0).max(1_000_000_000_000).nullable().optional(),
+        fxRateUsed: z.number().min(0.0001).max(1_000_000).nullable().optional(),
       })
     )
-    .min(1),
+    .min(1)
+    .max(20),
 });
 
 export const CreateGrnSchema = z.object({
@@ -151,10 +153,10 @@ export const CreateGrnSchema = z.object({
       z
         .object({
           productId: z.string().uuid(),
-          caseQty: z.number().int().min(1),
-          paidCases: z.number().int().min(0),
-          freeBonusCases: z.number().int().min(0).default(0),
-          invoiceLineTotalCents: z.number().int().min(0),
+          caseQty: z.number().int().min(1).max(1_000_000),
+          paidCases: z.number().int().min(0).max(100_000),
+          freeBonusCases: z.number().int().min(0).max(100_000).default(0),
+          invoiceLineTotalCents: z.number().int().min(0).max(1_000_000_000),
           lotCode: z.string().max(64).optional(),
           bestBeforeDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
         })
@@ -162,7 +164,8 @@ export const CreateGrnSchema = z.object({
           message: "Each GRN line must receive at least 1 paid or bonus case",
         })
     )
-    .min(1),
+    .min(1)
+    .max(500),
 });
 
 export const LoginSchema = z.object({
@@ -179,12 +182,13 @@ export const CreatePurchaseOrderSchema = z.object({
     .array(
       z.object({
         productId: z.string().uuid(),
-        caseQty: z.number().int().min(1),
-        orderedCases: z.number().int().min(1),
-        unitCostCents: z.number().int().min(0),
+        caseQty: z.number().int().min(1).max(1_000_000),
+        orderedCases: z.number().int().min(1).max(100_000),
+        unitCostCents: z.number().int().min(0).max(100_000_000),
       })
     )
-    .min(1),
+    .min(1)
+    .max(500),
 });
 
 export const UpdatePoStatusSchema = z.object({
@@ -560,6 +564,15 @@ export const LogProductionBatchSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 
+export function isValidIanaTimezone(tz: string): boolean {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const UpdateStoreSettingsSchema = z.object({
   legalName: z.string().trim().min(2).max(160).optional(),
   storeName: z.string().trim().min(2).max(120).optional(),
@@ -567,7 +580,7 @@ export const UpdateStoreSettingsSchema = z.object({
   taxId: z.string().trim().min(2).max(64).optional(),
   primaryCurrency: z.enum(["USD", "EUR", "THB", "SGD"]).optional(),
   secondaryCurrency: z.enum(["KHR", "USD", "THB", "EUR"]).nullable().optional(),
-  secondaryFxRate: z.number().positive().max(1_000_000).optional(),
+  secondaryFxRate: z.number().min(0.0001).max(1_000_000).optional(),
   secondaryRoundingStep: z.number().int().min(1).max(100_000).optional(),
   cashSkimLimitCents: z.number().int().min(1000).max(100_000_000).optional(),
   receiptHeader: z.string().trim().max(240).optional(),
@@ -583,14 +596,20 @@ export const UpdateStoreSettingsSchema = z.object({
   promptpayProxy: z.string().trim().min(8).max(32).optional(),
   paynowUen: z.string().trim().min(5).max(32).optional(),
   fiscalProvider: z.enum(["local_hash_chain", "fiskaly_tse"]).optional(),
-  storeTimezone: z.string().trim().min(3).max(64).optional(),
+  storeTimezone: z
+    .string()
+    .trim()
+    .min(3)
+    .max(64)
+    .refine(isValidIanaTimezone, { message: "Invalid IANA timezone identifier." })
+    .optional(),
   railFxRatesJson: z
     .object({
-      USD: z.number().positive().max(1_000_000),
-      KHR: z.number().positive().max(1_000_000),
-      THB: z.number().positive().max(1_000_000),
-      SGD: z.number().positive().max(1_000_000),
-      EUR: z.number().positive().max(1_000_000),
+      USD: z.number().min(0.0001).max(1_000_000),
+      KHR: z.number().min(0.0001).max(1_000_000),
+      THB: z.number().min(0.0001).max(1_000_000),
+      SGD: z.number().min(0.0001).max(1_000_000),
+      EUR: z.number().min(0.0001).max(1_000_000),
     })
     .partial()
     .strict()
@@ -611,8 +630,31 @@ export const PaymentWebhookSchema = z.object({
   billReference: z.string().trim().min(3).max(64),
   externalRef: z.string().trim().min(3).max(120),
   status: z.enum(["paid", "failed", "expired"]),
-  amountCents: z.number().int().min(1),
+  amountCents: z.number().int().min(1).max(100_000_000),
 });
+
+export const ParkedBasketLineSchema = z
+  .object({
+    lineKey: z.string().max(128).optional(),
+    productId: z.string().uuid().optional(),
+    categoryId: z.string().uuid().optional(),
+    sku: z.string().max(64).optional(),
+    name: z.string().max(200).optional(),
+    scannedBarcode: z.string().max(64).optional(),
+    packLabel: z.string().max(64).optional(),
+    packQty: z.number().int().min(1).max(100_000).optional(),
+    qtyPacks: z.number().int().min(1).max(100_000).optional(),
+    unitMode: UnitModeSchema.optional(),
+    weightGrams: z.number().int().min(1).max(500_000).nullable().optional(),
+    tareGrams: z.number().int().min(0).max(50_000).nullable().optional(),
+    embeddedPriceCents: z.number().int().min(0).max(100_000_000).nullable().optional(),
+    unitPriceCents: z.number().int().min(0).max(100_000_000).optional(),
+    unitCostCents: z.number().int().min(0).max(100_000_000).optional(),
+    taxRateBp: z.number().int().min(0).max(10_000).optional(),
+    taxInclusive: z.boolean().optional(),
+    requiresAgeCheck: z.boolean().optional(),
+  })
+  .strict();
 
 export const ParkBasketSchema = z.object({
   registerCode: z.string().trim().min(1).max(32).default("REG-01"),
@@ -620,7 +662,13 @@ export const ParkBasketSchema = z.object({
   customerId: z.string().uuid().nullable().optional(),
   couponCode: z.string().trim().max(40).nullable().optional(),
   note: z.string().trim().max(240).nullable().optional(),
-  lines: z.array(z.record(z.string(), z.unknown())).min(1).max(200),
+  lines: z
+    .array(ParkedBasketLineSchema)
+    .min(1)
+    .max(200)
+    .refine((lines) => JSON.stringify(lines).length <= 65_536, {
+      message: "Parked basket payload exceeds 64 KiB limit.",
+    }),
   subtotalCents: z.number().int().min(0).max(100_000_000),
 });
 
@@ -633,10 +681,19 @@ export const VerifySupervisorOverrideSchema = z.object({
     "price_override",
     "manual_discount",
     "no_sale_drawer",
+    "cash_drop",
     "recall_override",
   ]),
   reason: z.string().trim().min(3).max(200),
   registerCode: z.string().trim().min(1).max(32).default("REG-01"),
-  metadata: z.record(z.string(), z.unknown()).optional(),
+  metadata: z
+    .record(
+      z.string().min(1).max(64),
+      z.union([z.string().max(240), z.number().finite(), z.boolean(), z.null()])
+    )
+    .refine((m) => Object.keys(m).length <= 16, {
+      message: "Supervisor override metadata cannot exceed 16 fields.",
+    })
+    .optional(),
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { buildScaleBarcode } from "@supermarket/shared/barcodes";
 import type { UnitMode } from "@supermarket/shared/dtos";
 import {
@@ -62,9 +62,15 @@ export function PosFreshPluModal({
   const [selectedId, setSelectedId] = useState<string | null>(initialProductId);
   const [grossInput, setGrossInput] = useState("500");
   const [tareInput, setTareInput] = useState("0");
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setQuery("");
     setDeptFilter("ALL");
     const target =

@@ -1039,8 +1039,8 @@ export function ShiftDiagnosticsView({
               </div>
             </div>
             <div className="playbook-grid">
-              {(diag.recommendations ?? []).map((rec) => (
-                <div key={rec.priority} className="briefing-bullet">
+              {(diag.recommendations ?? []).map((rec, idx) => (
+                <div key={`${rec.priority}-${rec.title}-${idx}`} className="briefing-bullet">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span className={`tag ${rec.priority === "P1" ? "tag-red" : "tag-amber"}`}>
                       {rec.priority}

@@ -19,6 +19,7 @@ import {
   formatMeasure,
   formatMoney,
   generateUuidV7,
+  ParkBasketSchema,
   parseScaleBarcode,
   RecallProductSchema,
   UpdateStoreSettingsSchema,
@@ -1031,6 +1032,107 @@ describe("Milestone 2: SE Asia EMVCo QR (KHQR / PromptPay / PayNow), QR Matrix &
     // UTF-8 bytes for "é" are [0xC3, 0xA9] -> CRC-16/CCITT-FALSE = 0x7ACB (vs 1-byte Latin-1)
     expect(crc16CcittFalse("123456789")).toBe("29B1");
     expect(crc16CcittFalse("é")).toBe("7ACB");
+
+    // 9. Audit V2 regressions: KHQR Tag 30 <= 99-byte budget, tier_price measured exclusion + aggregation,
+    //    minNetUnitCentsByProduct client margin-guard parity, zero-decimal currency helper & schema bounds
+    const longKhqr = buildKhqrPayload({
+      accountId: "very_long_flagship_account@ababank",
+      merchantId: "MERCHANT-ID-1234567890-ABCDEFGHIJ",
+      acquiringBank: "Advanced Bank of Asia Cambodia PLC",
+      merchantName: "SupermarketOS Flagship",
+      currencyCode: "USD",
+      amountMinorUnits: 1250,
+      billReference: "INV-LONG-001",
+    });
+    expect(parseEmvQrTlv(longKhqr.payload).valid).toBe(true);
+
+    // tier_price must NOT trigger on weight_g grams, and MUST aggregate across split unit lines
+    const baseLine: CartInputLine = {
+      lineKey: "base",
+      productId: "p-base",
+      categoryId: "cat-bev",
+      sku: "BEV-BASE",
+      name: "Base Item",
+      scannedBarcode: "8850000000014",
+      packLabel: "Single",
+      packQty: 1,
+      qtyPacks: 1,
+      unitPriceCents: 200,
+      unitCostCents: 100,
+      taxRateBp: 0,
+      taxInclusive: true,
+      requiresAgeCheck: false,
+    };
+    const tierPromo: PromotionRule = {
+      id: "tier-6",
+      name: "Buy 6+ Save 10%",
+      promoType: "tier_price",
+      priority: 10,
+      combinable: false,
+      minMarginGuardBp: 500,
+      categoryIds: ["cat-bev"],
+      requiredQty: 6,
+      discountBp: 1000,
+    };
+    const weightedMeat: CartInputLine = {
+      ...baseLine,
+      lineKey: "w-1",
+      productId: "p-meat",
+      categoryId: "cat-bev",
+      unitMode: "weight_g",
+      weightGrams: 500,
+      qtyPacks: 1,
+      packQty: 1,
+      unitPriceCents: 1000,
+      unitCostCents: 500,
+    };
+    expect(evaluateCart([weightedMeat], [tierPromo]).totalDiscountCents).toBe(0);
+
+    const splitA: CartInputLine = { ...baseLine, lineKey: "s-a", productId: "p-a", categoryId: "cat-bev", qtyPacks: 3, packQty: 1, unitPriceCents: 200, unitCostCents: 100 };
+    const splitB: CartInputLine = { ...baseLine, lineKey: "s-b", productId: "p-b", categoryId: "cat-bev", qtyPacks: 3, packQty: 1, unitPriceCents: 200, unitCostCents: 100 };
+    expect(evaluateCart([splitA, splitB], [tierPromo]).totalDiscountCents).toBe(120);
+
+    // Client margin-guard parity via minNetUnitCentsByProduct when unitCostCents === 0
+    const zeroCostClientLine: CartInputLine = {
+      ...baseLine,
+      lineKey: "cli-1",
+      productId: "p-floor",
+      qtyPacks: 1,
+      packQty: 1,
+      unitPriceCents: 500,
+      unitCostCents: 0,
+      taxRateBp: 0,
+      taxInclusive: true,
+    };
+    const floorPromo: PromotionRule = {
+      id: "clear-floor",
+      name: "Clearance 50%",
+      promoType: "clearance",
+      priority: 1,
+      combinable: false,
+      minMarginGuardBp: 2000,
+      productIds: ["p-floor"],
+      discountBp: 5000,
+      minNetUnitCentsByProduct: { "p-floor": 420 },
+    };
+    expect(evaluateCart([zeroCostClientLine], [floorPromo]).totalDiscountCents).toBe(80);
+
+    // Schema bounds: reject near-zero FX rate, invalid timezone, and arbitrary parked basket keys
+    expect(UpdateStoreSettingsSchema.safeParse({ secondaryFxRate: 1e-7 }).success).toBe(false);
+    expect(UpdateStoreSettingsSchema.safeParse({ storeTimezone: "Mars/Olympus" }).success).toBe(false);
+    expect(UpdateStoreSettingsSchema.safeParse({ storeTimezone: "Asia/Phnom_Penh" }).success).toBe(true);
+    expect(
+      ParkBasketSchema.safeParse({
+        subtotalCents: 100,
+        lines: [{ sku: "A", qtyPacks: 1, evilBlob: "x".repeat(1000) }],
+      }).success
+    ).toBe(false);
+    expect(
+      ParkBasketSchema.safeParse({
+        subtotalCents: 100,
+        lines: [{ sku: "A", qtyPacks: 1 }],
+      }).success
+    ).toBe(true);
   });
 });
 

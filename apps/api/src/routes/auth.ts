@@ -13,6 +13,7 @@ import { auditLogs, db, supervisorOverrides, userSessions, users } from "../db/i
 import {
   hashPin,
   requireAuth,
+  requireRole,
   runDummyPinWork,
   SESSION_COOKIE_NAME,
   signSessionToken,
@@ -196,7 +197,7 @@ export async function authRoutes(app: FastifyInstance) {
         if (failState.locked) {
           reply.header("Retry-After", String(failState.retryAfterSec));
           return reply.status(429).send({
-            error: `Account temporarily locked due to repeated failed PIN attempts. Retry in ${lockState.retryAfterSec}s.`,
+            error: `Account temporarily locked due to repeated failed PIN attempts. Retry in ${failState.retryAfterSec}s.`,
           });
         }
         return reply.status(401).send({ error: "Current PIN is incorrect." });
@@ -236,7 +237,7 @@ export async function authRoutes(app: FastifyInstance) {
   // In-lane Supervisor PIN Override (authorizes manager/owner action without logging out cashier)
   app.post(
     "/api/auth/verify-override",
-    { preHandler: [requireAuth, loginLimiter] },
+    { preHandler: [requireRole(["owner", "manager", "cashier"]), loginLimiter] },
     async (req, reply) => {
       const parsed = VerifySupervisorOverrideSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -335,6 +336,8 @@ export async function authRoutes(app: FastifyInstance) {
           supervisorUserId: found.id,
           supervisorName: found.fullName,
           supervisorRole: found.role,
+          // no_sale_drawer takes effect immediately and cannot be replayed onto a later sale
+          consumedAt: data.actionType === "no_sale_drawer" ? now : null,
           expiresAt,
         });
 

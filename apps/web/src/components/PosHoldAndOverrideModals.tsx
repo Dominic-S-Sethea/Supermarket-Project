@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ParkedBasketDto, SupervisorOverrideAction } from "@supermarket/shared/dtos";
 import { formatMoney } from "@supermarket/shared/money";
 import { KeyRound, PauseCircle, PlayCircle, ShieldAlert, Trash2, X } from "lucide-react";
@@ -44,7 +44,7 @@ export function PosParkedBasketsModal({
   loading: boolean;
   busyId: string | null;
   error: string | null;
-  onParkCurrent: (customerLabel: string, note: string) => Promise<void>;
+  onParkCurrent: (customerLabel: string, note: string) => Promise<boolean | void>;
   onRecall: (basket: LocalOrServerParkedBasket) => Promise<void>;
   onDiscard: (basket: LocalOrServerParkedBasket) => Promise<void>;
   onClose: () => void;
@@ -75,7 +75,7 @@ export function PosParkedBasketsModal({
       </div>
 
       {error && (
-        <div className="banner banner-red" role="alert">
+        <div id="parked-error-banner" className="banner banner-red" role="alert">
           <span>{error}</span>
         </div>
       )}
@@ -115,9 +115,11 @@ export function PosParkedBasketsModal({
             className="btn btn-primary btn-sm"
             disabled={busyId === "park"}
             onClick={() => {
-              void onParkCurrent(customerLabel.trim(), note.trim()).then(() => {
-                setCustomerLabel("");
-                setNote("");
+              void onParkCurrent(customerLabel.trim(), note.trim()).then((ok) => {
+                if (ok !== false) {
+                  setCustomerLabel("");
+                  setNote("");
+                }
               });
             }}
           >
@@ -227,6 +229,15 @@ export function PosSupervisorOverrideModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setPin("");
+    setReason("");
+    setError(null);
+    if (open) {
+      setActionType(defaultAction);
+    }
+  }, [open, defaultAction]);
+
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
@@ -285,7 +296,7 @@ export function PosSupervisorOverrideModal({
       </div>
 
       {error && (
-        <div className="banner banner-red" role="alert">
+        <div id="override-error-banner" className="banner banner-red" role="alert">
           <span>{error}</span>
         </div>
       )}
@@ -303,6 +314,7 @@ export function PosSupervisorOverrideModal({
             disabled={busy}
           >
             <option value="no_sale_drawer">No-Sale Cash Drawer Open (Change / Skim)</option>
+            <option value="cash_drop">Authorize Safe Cash Drop / Skim</option>
             <option value="basket_void">Authorize Full Basket Clear / Void</option>
             <option value="line_void">Authorize Line Item Void</option>
             <option value="price_override">Authorize Manual Price / Discount Exception</option>
@@ -330,6 +342,8 @@ export function PosSupervisorOverrideModal({
               className="input mono"
               placeholder="••••"
               value={pin}
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? "override-error-banner" : undefined}
               onChange={(e) => setPin(e.target.value)}
               disabled={busy}
             />
@@ -342,6 +356,8 @@ export function PosSupervisorOverrideModal({
             className="input"
             placeholder="e.g. Customer requested small bills / damaged packaging"
             value={reason}
+            aria-invalid={Boolean(error)}
+            aria-describedby={error ? "override-error-banner" : undefined}
             onChange={(e) => setReason(e.target.value)}
             disabled={busy}
           />

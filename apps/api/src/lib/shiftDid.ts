@@ -159,11 +159,13 @@ export function computeDidStats(
 
 export async function evaluateShiftExperiment(
   db: typeof dbClient,
-  spec: ShiftExperimentSpec
+  spec: ShiftExperimentSpec,
+  storeTimezone = "Asia/Phnom_Penh"
 ): Promise<DidResult> {
   const minDate = spec.preStartDate < spec.postStartDate ? spec.preStartDate : spec.postStartDate;
   const maxDate = spec.preEndDate > spec.postEndDate ? spec.preEndDate : spec.postEndDate;
 
+  // Use sargable UTC timestamp bounds plus AT TIME ZONE storeTimezone bucketing and net-of-VAT/reversals revenue (BD-11, OPS-02, OPS-09)
   const res = await db.execute(sql`
     WITH days AS (
       SELECT generate_series(${minDate}::date, ${maxDate}::date, interval '1 day')::date AS day_dt
@@ -173,16 +175,24 @@ export async function evaluateShiftExperiment(
     ),
     daily_sales AS (
       SELECT
-        DATE(sold_at) AS day_dt,
+        (sold_at AT TIME ZONE ${storeTimezone})::date AS day_dt,
         CASE
-          WHEN EXTRACT(HOUR FROM sold_at) < 12 THEN 'morning'
-          WHEN EXTRACT(HOUR FROM sold_at) < 17 THEN 'afternoon'
+          WHEN EXTRACT(HOUR FROM (sold_at AT TIME ZONE ${storeTimezone})) < 12 THEN 'morning'
+          WHEN EXTRACT(HOUR FROM (sold_at AT TIME ZONE ${storeTimezone})) < 17 THEN 'afternoon'
           ELSE 'evening'
         END AS shift_key,
-        COALESCE(SUM(CASE WHEN kind = 'sale' THEN total_cents ELSE -total_cents END), 0)::bigint AS rev_cents
+        COALESCE(
+          SUM(
+            CASE
+              WHEN kind = 'sale' THEN (total_cents - tax_cents)
+              ELSE -(total_cents - tax_cents)
+            END
+          ),
+          0
+        )::bigint AS rev_cents
       FROM sales
-      WHERE DATE(sold_at) >= ${minDate}::date
-        AND DATE(sold_at) <= ${maxDate}::date
+      WHERE sold_at >= (${minDate}::timestamp AT TIME ZONE ${storeTimezone})
+        AND sold_at < ((${maxDate}::date + 1)::timestamp AT TIME ZONE ${storeTimezone})
       GROUP BY 1, 2
     )
     SELECT

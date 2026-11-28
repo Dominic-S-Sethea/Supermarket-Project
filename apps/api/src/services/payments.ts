@@ -89,12 +89,22 @@ export function resolveRailAmountMinorUnits(
       step,
       isZeroDecimal
     );
+    if (amountMinor < 1) {
+      throw new PaymentConfigError(
+        `Converted ${targetCurrency} amount rounded to 0 (check secondaryFxRate=${settings.secondaryFxRate}).`
+      );
+    }
     return { amountMinor, fxRateUsed: settings.secondaryFxRate, foreignAmount: amountMinor };
   }
   const railRates = settings.railFxRatesJson as Record<string, unknown> | null | undefined;
   const railRate = railRates && typeof railRates === "object" ? railRates[targetCurrency] : undefined;
   if (typeof railRate === "number" && Number.isFinite(railRate) && railRate > 0) {
     const amountMinor = convertToSecondaryCurrency(amountCents, railRate, step, isZeroDecimal);
+    if (amountMinor < 1) {
+      throw new PaymentConfigError(
+        `Converted ${targetCurrency} amount rounded to 0 (check railFxRatesJson.${targetCurrency}=${railRate}).`
+      );
+    }
     return { amountMinor, fxRateUsed: railRate, foreignAmount: amountMinor };
   }
   throw new PaymentConfigError(
@@ -115,6 +125,22 @@ function buildRailQr(
   const nowMs = Date.now();
   if (input.rail === "card_terminal") {
     const currencyCode = (input.currencyCode ?? settings.primaryCurrency ?? "USD").toUpperCase();
+    const primary = (settings.primaryCurrency || "USD").toUpperCase();
+    if (currencyCode !== primary) {
+      if (currencyCode !== "USD" && currencyCode !== "KHR" && currencyCode !== "THB" && currencyCode !== "SGD") {
+        throw new PaymentConfigError(
+          `Unsupported foreign card_terminal currency "${currencyCode}" (store primary: ${primary}).`
+        );
+      }
+      const resolved = resolveRailAmountMinorUnits(input.amountCents, currencyCode, settings);
+      return {
+        currencyCode,
+        displayAmount: formatCurrency(resolved.amountMinor, currencyCode),
+        qrPayload: null,
+        foreignAmount: resolved.foreignAmount,
+        fxRateUsed: resolved.fxRateUsed,
+      };
+    }
     return {
       currencyCode,
       displayAmount: formatCurrency(input.amountCents, currencyCode),

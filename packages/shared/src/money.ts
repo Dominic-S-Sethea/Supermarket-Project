@@ -308,6 +308,14 @@ const CURRENCY_SYMBOLS: Record<string, { symbol: string; zeroDecimal?: boolean; 
 };
 
 /**
+ * Returns true if the given ISO-4217 currency code uses zero decimal places (e.g. KHR).
+ */
+export function isZeroDecimalCurrency(currencyCode?: string | null): boolean {
+  if (!currencyCode) return false;
+  return Boolean(CURRENCY_SYMBOLS[currencyCode.trim().toUpperCase()]?.zeroDecimal);
+}
+
+/**
  * Format an integer minor-unit amount (or whole riel for KHR) in the specified currency code.
  */
 export function formatCurrency(amountInt: number, currencyCode = "USD"): string {

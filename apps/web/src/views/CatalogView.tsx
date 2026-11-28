@@ -75,6 +75,10 @@ export function CatalogView({
     setSelected(item);
     setZplOutput(null);
     setDrawerNotice(null);
+    setCycleQty("");
+    setNewPackQty(6);
+    setNewPackLabel("6-Pack");
+    setNewPackPrice("9.50");
     setRecallReasonInput(item.recallReason ?? "");
     setNewBc(buildValidEan13("887", Math.floor(100000 + Math.random() * 899999)));
   };

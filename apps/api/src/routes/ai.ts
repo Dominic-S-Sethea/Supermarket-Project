@@ -6,7 +6,7 @@ import {
   ParseInvoiceSchema,
   PromotionRulesSchema,
 } from "@supermarket/shared";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { registerActiveSseResponse } from "../plugins/metrics.js";
@@ -89,7 +89,61 @@ const ExecuteCreatePromoPayloadSchema = z
   .refine(
     (d) => d.rulesJson.bundlePriceCents == null || d.rulesJson.bundlePriceCents >= 50,
     { message: "Promotion bundlePriceCents must be at least 50 cents ($0.50)." }
-  );
+  )
+  .superRefine((d, ctx) => {
+    const r = d.rulesJson;
+    if (d.promoType === "bogo") {
+      if (!r.buyQty || !r.getQty || r.getQty > r.buyQty) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["rulesJson", "getQty"],
+          message: "AI BOGO promotion requires positive buyQty/getQty with getQty <= buyQty.",
+        });
+      } else {
+        const rawBp = r.discountBp ?? 10000;
+        const effBp = Math.round((r.getQty * rawBp) / (r.buyQty + r.getQty));
+        if (effBp > env.aiMaxPromoDiscountBp) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["rulesJson", "discountBp"],
+            message: `Effective BOGO discount (${effBp} bp) exceeds AI safety limit (${env.aiMaxPromoDiscountBp} bp).`,
+          });
+        }
+      }
+    } else if (d.promoType === "mix_and_match") {
+      if (!r.requiredQty || r.requiredQty < 2 || r.bundlePriceCents == null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["rulesJson", "bundlePriceCents"],
+          message: "Mix-and-match promotion requires requiredQty >= 2 and bundlePriceCents.",
+        });
+      }
+    } else if (d.promoType === "clearance" && (!r.discountBp || r.discountBp < 1)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["rulesJson", "discountBp"],
+        message: "Clearance promotion requires positive discountBp.",
+      });
+    } else if (
+      d.promoType === "tier_price" &&
+      (!r.requiredQty || r.requiredQty < 2 || !r.discountBp)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["rulesJson", "requiredQty"],
+        message: "Tier price promotion requires requiredQty >= 2 and discountBp.",
+      });
+    } else if (
+      d.promoType === "basket_threshold" &&
+      (!r.minBasketCents || !r.flatDiscountCents)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["rulesJson", "flatDiscountCents"],
+        message: "Basket threshold promotion requires minBasketCents and flatDiscountCents.",
+      });
+    }
+  });
 
 export async function aiRoutes(app: FastifyInstance) {
   const aiComputeLimiter = createRateLimiter({
@@ -161,7 +215,10 @@ export async function aiRoutes(app: FastifyInstance) {
   );
 
   // Multimodal Supplier Invoice / Delivery Note -> GRN Scanner
-  app.post("/api/ai/grn/parse-invoice", { preHandler: managerAiLimited }, async (req, reply) => {
+  app.post(
+    "/api/ai/grn/parse-invoice",
+    { preHandler: managerAiLimited, bodyLimit: 12 * 1024 * 1024 },
+    async (req, reply) => {
     const parsed = ParseInvoiceSchema.safeParse(req.body);
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
     return parseSupplierInvoice(parsed.data);
@@ -217,9 +274,24 @@ export async function aiRoutes(app: FastifyInstance) {
     if (!UuidSchema.safeParse(id).success) {
       return reply.status(400).send({ error: "Invalid conversation ID format." });
     }
-    await db
-      .delete(aiConversations)
-      .where(and(eq(aiConversations.id, id), eq(aiConversations.userId, req.authUser!.id)));
+    await db.transaction(async (tx) => {
+      const [owned] = await tx
+        .select({ id: aiConversations.id })
+        .from(aiConversations)
+        .where(and(eq(aiConversations.id, id), eq(aiConversations.userId, req.authUser!.id)))
+        .limit(1);
+      if (!owned) return;
+      // Remove unexecuted actions cleanly; executed actions survive detached (conversation_id = NULL via 0005 FK)
+      await tx
+        .delete(aiProposedActions)
+        .where(
+          and(
+            eq(aiProposedActions.conversationId, id),
+            sql`${aiProposedActions.status} IN ('pending', 'rejected')`
+          )
+        );
+      await tx.delete(aiConversations).where(eq(aiConversations.id, id));
+    });
     return { deleted: true };
   });
 
@@ -260,10 +332,22 @@ export async function aiRoutes(app: FastifyInstance) {
       content: msgText,
     });
 
-    const result = await runCopilotTurn(msgText, previousInteractionId, {
-      conversationId,
-      user,
+    const abortController = new AbortController();
+    req.raw.on("close", () => {
+      if (!reply.sent) {
+        abortController.abort();
+      }
     });
+
+    const result = await runCopilotTurn(
+      msgText,
+      previousInteractionId,
+      {
+        conversationId,
+        user,
+      },
+      abortController.signal
+    );
 
     const [assistantMsg] = await db
       .insert(aiMessages)
@@ -342,13 +426,18 @@ export async function aiRoutes(app: FastifyInstance) {
     const origin = req.headers.origin;
     const headers: Record<string, string> = {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": "no-store, no-cache, private, no-transform",
       Connection: "keep-alive",
       "X-Request-Id": req.correlationId || generateUuidV7(),
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     };
+    if (req.protocol === "https") {
+      headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+    }
     if (origin && app.allowedOrigins.has(origin)) {
       headers["Access-Control-Allow-Origin"] = origin;
       headers["Access-Control-Allow-Credentials"] = "true";
@@ -461,7 +550,9 @@ export async function aiRoutes(app: FastifyInstance) {
         .from(aiProposedActions)
         .where(eq(aiProposedActions.id, id))
         .for("update");
-      if (!action) return { status: 404 as const, error: "Proposed action not found" };
+      if (!action || !action.conversationId) {
+        return { status: 404 as const, error: "Proposed action not found" };
+      }
       const [ownerConv] = await tx
         .select({ id: aiConversations.id })
         .from(aiConversations)
@@ -588,6 +679,13 @@ export async function aiRoutes(app: FastifyInstance) {
             error: `Proposed price (${newSellPrice}c) exceeds maximum 40% single-step drop from current shelf price (${primary.sellPriceCents}c).`,
           };
         }
+        const maxAllowedStepPrice = Math.max(primary.sellPriceCents * 2, primaryFloorCents);
+        if (primary.sellPriceCents > 0 && newSellPrice > maxAllowedStepPrice) {
+          return {
+            status: 400 as const,
+            error: `Proposed price (${newSellPrice}c) exceeds maximum +100% single-step increase ceiling from current shelf price (${primary.sellPriceCents}c).`,
+          };
+        }
 
         const ratio = newSellPrice / Math.max(1, primary.sellPriceCents);
 
@@ -647,6 +745,94 @@ export async function aiRoutes(app: FastifyInstance) {
           return { status: 400 as const, error: "Proposed promotion payload failed validation." };
         }
         const payload = parsed.data;
+        const scopedPids = payload.rulesJson.productIds ?? [];
+        const scopedCids = payload.rulesJson.categoryIds ?? [];
+        const { evaluateCart: evalPromoCart } = await import("@supermarket/shared");
+        const { inArray: inArr } = await import("drizzle-orm");
+        const scopedProds = await tx
+          .select({
+            id: products.id,
+            sku: products.sku,
+            name: products.name,
+            categoryId: products.categoryId,
+            avgCostCents: products.avgCostCents,
+            requiresAgeCheck: products.requiresAgeCheck,
+            taxRateBp: taxRates.rateBp,
+            taxInclusive: taxRates.isInclusive,
+            barcode: productBarcodes.barcode,
+            packLabel: productBarcodes.packLabel,
+            packQty: productBarcodes.packQty,
+            sellPriceCents: productBarcodes.sellPriceCents,
+          })
+          .from(products)
+          .innerJoin(taxRates, eq(products.taxRateId, taxRates.id))
+          .innerJoin(
+            productBarcodes,
+            and(eq(productBarcodes.productId, products.id), eq(productBarcodes.isPrimary, true))
+          )
+          .where(
+            scopedPids.length > 0
+              ? inArr(products.id, scopedPids)
+              : inArr(products.categoryId, scopedCids)
+          )
+          .limit(5);
+        if (scopedProds.length === 0) {
+          return { status: 400 as const, error: "No active products matched promotion scope." };
+        }
+        if (scopedProds.some((p) => p.avgCostCents <= 0)) {
+          return {
+            status: 400 as const,
+            error: "Cannot execute AI promotion on zero-cost products.",
+          };
+        }
+        const simQty =
+          payload.promoType === "bogo"
+            ? (payload.rulesJson.buyQty ?? 2) + (payload.rulesJson.getQty ?? 1)
+            : payload.promoType === "tier_price" || payload.promoType === "mix_and_match"
+              ? Math.max(1, payload.rulesJson.requiredQty ?? 2)
+              : 1;
+        const simRes = evalPromoCart(
+          scopedProds.map((p, idx) => ({
+            lineKey: `exec-${idx}`,
+            productId: p.id,
+            categoryId: p.categoryId,
+            sku: p.sku,
+            name: p.name,
+            scannedBarcode: p.barcode,
+            packLabel: p.packLabel,
+            packQty: p.packQty,
+            qtyPacks: simQty,
+            unitPriceCents: p.sellPriceCents,
+            unitCostCents: p.avgCostCents,
+            taxRateBp: p.taxRateBp,
+            taxInclusive: p.taxInclusive,
+            requiresAgeCheck: p.requiresAgeCheck,
+          })),
+          [
+            {
+              id: "exec-check",
+              name: payload.name,
+              promoType: payload.promoType,
+              priority: payload.priority,
+              combinable: payload.combinable,
+              minMarginGuardBp: payload.minMarginGuardBp ?? 1000,
+              daypartStartHour: payload.daypartStartHour ?? null,
+              daypartEndHour: payload.daypartEndHour ?? null,
+              ...payload.rulesJson,
+            },
+          ],
+          payload.daypartStartHour != null ? { evalHour: payload.daypartStartHour } : undefined
+        );
+        if (
+          simRes.subtotalBeforeDiscountCents > 0 &&
+          Math.round((simRes.totalDiscountCents * 10000) / simRes.subtotalBeforeDiscountCents) >
+            env.aiMaxPromoDiscountBp
+        ) {
+          return {
+            status: 400 as const,
+            error: `Simulated effective discount exceeds AI safety ceiling (${env.aiMaxPromoDiscountBp} bp).`,
+          };
+        }
         const now = new Date();
         const [promo] = await tx
           .insert(promotions)

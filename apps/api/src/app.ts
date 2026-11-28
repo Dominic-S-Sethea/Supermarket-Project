@@ -61,7 +61,7 @@ export async function buildApp(logger = true) {
           },
         }
       : false,
-    bodyLimit: 12 * 1024 * 1024,
+    bodyLimit: 1 * 1024 * 1024,
   });
 
   const registeredRoutes: { method: string; url: string }[] = [];
@@ -108,8 +108,8 @@ export async function buildApp(logger = true) {
 
   app.setErrorHandler((err, req, reply) => {
     const pgCode = getPgErrorCode(err);
-    if (pgCode === "22P02") {
-      return reply.status(400).send({ error: "Invalid identifier or parameter format." });
+    if (pgCode === "22P02" || pgCode === "22003") {
+      return reply.status(400).send({ error: "Invalid identifier or out-of-range numeric parameter." });
     }
     if (pgCode === "23505") {
       return reply.status(409).send({ error: "A record with this unique value already exists." });

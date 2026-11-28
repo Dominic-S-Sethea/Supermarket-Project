@@ -36,6 +36,7 @@ import {
   taxRates,
 } from "../db/index.js";
 import { env } from "../config/env.js";
+import { escapeLikePattern } from "../lib/helpers.js";
 import type { AuthUser } from "../plugins/auth.js";
 
 export const MAX_PROPOSALS_PER_TURN = 3;
@@ -449,25 +450,26 @@ async function executeCopilotToolInner(
         .groupBy(stockMovements.productId)
         .as("unfolded_sq");
 
+      const escapedQ = `%${escapeLikePattern(q)}%`;
       const bcMatches = await db
         .select({ productId: productBarcodes.productId })
         .from(productBarcodes)
-        .where(ilike(productBarcodes.barcode, `%${q}%`))
+        .where(ilike(productBarcodes.barcode, escapedQ))
         .limit(25);
       const bcPids = bcMatches.map((b) => b.productId);
 
       const whereCond =
         bcPids.length > 0
           ? or(
-              ilike(products.name, `%${q}%`),
-              ilike(products.sku, `%${q}%`),
-              ilike(products.brand, `%${q}%`),
+              ilike(products.name, escapedQ),
+              ilike(products.sku, escapedQ),
+              ilike(products.brand, escapedQ),
               inArray(products.id, bcPids)
             )
           : or(
-              ilike(products.name, `%${q}%`),
-              ilike(products.sku, `%${q}%`),
-              ilike(products.brand, `%${q}%`)
+              ilike(products.name, escapedQ),
+              ilike(products.sku, escapedQ),
+              ilike(products.brand, escapedQ)
             );
 
       const rows = await db
@@ -800,7 +802,7 @@ async function executeCopilotToolInner(
       const [sup] = await db
         .select()
         .from(suppliers)
-        .where(ilike(suppliers.name, `%${supQuery}%`))
+        .where(ilike(suppliers.name, `%${escapeLikePattern(supQuery)}%`))
         .limit(1);
       if (!sup) {
         return { error: `No supplier matched "${supQuery}".` };
@@ -915,7 +917,9 @@ async function executeCopilotToolInner(
         })
         .from(products)
         .innerJoin(taxRates, eq(products.taxRateId, taxRates.id))
-        .where(isUuid ? eq(products.id, key) : ilike(products.sku, key))
+        .where(
+          isUuid ? eq(products.id, key) : sql`upper(${products.sku}) = ${key.toUpperCase()}`
+        )
         .limit(1);
 
       if (!prod) {
@@ -948,6 +952,33 @@ async function executeCopilotToolInner(
       );
       const requestedPrice = finiteIntInRange(args.newSellPriceCents, 1, 10_000_000);
       const targetPrice = requestedPrice ?? openAlert?.suggestedSellPriceCents ?? suggested;
+
+      // Enforce floor-margin, max -40% drop, AND max +100% single-step upward price ceiling at proposal time (SEC-12)
+      const floorPrice = computeSuggestedSellPriceCents(
+        prod.avgCostCents * primaryBc.packQty,
+        prod.minMarginBp,
+        prod.taxRateBp,
+        prod.taxInclusive,
+        5
+      );
+      if (targetPrice < floorPrice) {
+        return {
+          error: `Proposed price (${targetPrice}c) breaches product floor margin guard (minimum ${floorPrice}c).`,
+        };
+      }
+      if (primaryBc.sellPriceCents > 0 && targetPrice < Math.floor(primaryBc.sellPriceCents * 0.6)) {
+        return {
+          error: `Proposed price (${targetPrice}c) exceeds maximum 40% single-step drop from current shelf price (${primaryBc.sellPriceCents}c).`,
+        };
+      }
+      if (
+        primaryBc.sellPriceCents > 0 &&
+        targetPrice > Math.max(primaryBc.sellPriceCents * 2, floorPrice)
+      ) {
+        return {
+          error: `Proposed price (${targetPrice}c) exceeds maximum +100% single-step increase ceiling from current shelf price (${primaryBc.sellPriceCents}c).`,
+        };
+      }
 
       const currentMarginBp = computeNetMarginBp(
         primaryBc.sellPriceCents,
@@ -1104,6 +1135,24 @@ async function executeCopilotToolInner(
       const getQty = finiteIntInRange(args.getQty, 1, 50);
       if (getQty !== null) rulesJson.getQty = getQty;
 
+      if (promoType === "bogo") {
+        const effBuy = buyQty ?? 0;
+        const effGet = getQty ?? 0;
+        if (effBuy < 1 || effGet < 1) {
+          return { error: "BOGO promotions require positive buyQty and getQty." };
+        }
+        if (effGet > effBuy) {
+          return { error: `BOGO getQty (${effGet}) cannot exceed buyQty (${effBuy}) in AI proposals.` };
+        }
+        const rawBogoDiscBp = discountBp ?? 10000;
+        const effectiveBogoBp = Math.round((effGet * rawBogoDiscBp) / (effBuy + effGet));
+        if (effectiveBogoBp > env.aiMaxPromoDiscountBp) {
+          return {
+            error: `Effective BOGO discount (${effectiveBogoBp} bp) exceeds AI safety limit (${env.aiMaxPromoDiscountBp} bp).`,
+          };
+        }
+      }
+
       // Dry-run simulate through @supermarket/shared evaluateCart()
       const sampleProds = await db
         .select({
@@ -1135,6 +1184,12 @@ async function executeCopilotToolInner(
 
       if (sampleProds.length === 0) {
         return { error: "No active priced products matched the promotion scope." };
+      }
+      if (sampleProds.some((p) => p.avgCostCents <= 0)) {
+        return {
+          error:
+            "Cannot propose AI promotion on products with zero wholesale cost (margin guard cannot be verified).",
+        };
       }
 
       const qtyPerLine =
@@ -1178,6 +1233,21 @@ async function executeCopilotToolInner(
         [rule],
         daypartStartHour !== null ? { evalHour: daypartStartHour } : undefined
       );
+
+      // Enforce effective discount ratio ceiling across all promo types (BOGO, mix_and_match, tier, clearance, basket) (SEC-05)
+      if (
+        sim.subtotalBeforeDiscountCents > 0 &&
+        Math.round((sim.totalDiscountCents * 10000) / sim.subtotalBeforeDiscountCents) >
+          env.aiMaxPromoDiscountBp
+      ) {
+        const effPct = (
+          (sim.totalDiscountCents * 100) /
+          sim.subtotalBeforeDiscountCents
+        ).toFixed(1);
+        return {
+          error: `Simulated effective discount (${effPct}%) exceeds AI safety limit (${(env.aiMaxPromoDiscountBp / 100).toFixed(1)}%).`,
+        };
+      }
 
       const payloadJson = {
         name: promoName,

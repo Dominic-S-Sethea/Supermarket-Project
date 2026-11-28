@@ -45,6 +45,8 @@ export default defineConfig({
           process.env.PAYMENT_WEBHOOK_SECRET || "e2e-test-payment-webhook-secret-32chars",
         ENABLE_SANDBOX_PAYMENT_SIMULATION:
           process.env.E2E_ENABLE_SANDBOX_SIMULATION ?? "true",
+        ALLOW_PROD_SANDBOX_SIMULATION: "true",
+        ENABLE_OPENAPI_DOCS: "true",
         PORT: "4000",
         HOST: "127.0.0.1",
         CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173",

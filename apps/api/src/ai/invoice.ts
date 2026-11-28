@@ -226,14 +226,25 @@ export async function parseSupplierInvoice(
                 mime_type: verifiedMime,
               };
 
-        const interaction = await raceWithTimeoutAndAbort(
-          ai.interactions.create({
-            model: env.geminiCopilotModel,
-            input: [{ type: "text", text: prompt }, mediaBlock],
-            store: false,
-          }),
-          env.geminiTimeoutMs
-        );
+        const ac = new AbortController();
+        const timeoutId = setTimeout(() => ac.abort(), env.geminiTimeoutMs);
+        let interaction;
+        try {
+          interaction = await raceWithTimeoutAndAbort(
+            ai.interactions.create(
+              {
+                model: env.geminiCopilotModel,
+                input: [{ type: "text", text: prompt }, mediaBlock],
+                store: false,
+              },
+              { signal: ac.signal, timeout: env.geminiTimeoutMs }
+            ),
+            env.geminiTimeoutMs,
+            ac.signal
+          );
+        } finally {
+          clearTimeout(timeoutId);
+        }
 
         const outText = interaction.output_text ?? "";
         const jsonMatch = outText.match(/\{[\s\S]*\}/);
@@ -292,10 +303,11 @@ export async function parseSupplierInvoice(
   const supHint = (raw.supplierName ?? "").trim();
   let matchedSupplier: (typeof suppliers.$inferSelect) | null = null;
   if (supHint) {
+    const { escapeLikePattern } = await import("../lib/helpers.js");
     const [exactMatch] = await db
       .select()
       .from(suppliers)
-      .where(ilike(suppliers.name, `%${supHint}%`))
+      .where(ilike(suppliers.name, `%${escapeLikePattern(supHint)}%`))
       .limit(1);
     if (exactMatch) {
       matchedSupplier = exactMatch;

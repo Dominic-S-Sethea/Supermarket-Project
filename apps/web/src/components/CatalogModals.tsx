@@ -8,6 +8,7 @@ import {
 } from "@supermarket/shared/money";
 import { AlertTriangle, Barcode, Plus, Printer, ShieldAlert, X } from "lucide-react";
 import { ModalDialog, SlideDrawer } from "./AccessibleDialog";
+import { ConfirmActionButton } from "./ConfirmActionButton";
 
 export interface CatalogBarcodeItem {
   id: string;
@@ -309,14 +310,14 @@ export function CatalogInspectorDrawer({
                         {canEditCatalog && (
                           <td className="text-right">
                             {!b.isPrimary && (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
+                              <ConfirmActionButton
+                                label="Remove"
+                                confirmLabel="Confirm Remove"
+                                ariaLabel={`Remove barcode ${b.barcode}`}
+                                confirmAriaLabel={`Confirm remove barcode ${b.barcode}`}
                                 disabled={drawerBusy}
-                                onClick={() => onDeleteBarcode(b.id)}
-                              >
-                                Remove
-                              </button>
+                                onConfirm={() => onDeleteBarcode(b.id)}
+                              />
                             )}
                           </td>
                         )}

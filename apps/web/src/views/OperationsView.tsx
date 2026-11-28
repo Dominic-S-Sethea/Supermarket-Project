@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import type { UserRole } from "@supermarket/shared/dtos";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import type { UnitMode, UserRole } from "@supermarket/shared/dtos";
 import { computeEffectiveUnitCostCents, formatBp, formatMoney } from "@supermarket/shared/money";
 import { AlertTriangle, Award, Check, ChefHat, ClipboardList, FileText, FileUp, Ghost, PackageCheck, Percent, Search, Sparkles, Trash2 } from "lucide-react";
 import { apiGet, apiPost } from "../api";
@@ -65,6 +65,7 @@ interface ProductPick {
   id: string;
   sku: string;
   name: string;
+  unitMode?: UnitMode;
   avgCostCents?: number;
   primarySellPriceCents: number;
 }
@@ -131,6 +132,7 @@ export function OperationsView({
   const [skuSearch, setSkuSearch] = useState("");
   const [productOptions, setProductOptions] = useState<ProductPick[]>([]);
   const [selectedProdId, setSelectedProdId] = useState("");
+  const pinnedProductRef = useRef<ProductPick | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -234,10 +236,15 @@ export function OperationsView({
             controller.signal
           );
           if (controller.signal.aborted) return;
-          setProductOptions(res.items);
-          if (res.items.length > 0) {
+          const pinned = pinnedProductRef.current;
+          const merged =
+            pinned && !res.items.some((i) => i.id === pinned.id)
+              ? [pinned, ...res.items]
+              : res.items;
+          setProductOptions(merged);
+          if (merged.length > 0) {
             setSelectedProdId((prev) =>
-              res.items.some((i) => i.id === prev) ? prev : res.items[0].id
+              merged.some((i) => i.id === prev) ? prev : merged[0].id
             );
           }
         } catch (err) {
@@ -253,12 +260,21 @@ export function OperationsView({
     };
   }, [skuSearch, canManage]);
 
+  const selectedProd = productOptions.find((p) => p.id === selectedProdId) ?? null;
+  const selectedUnitMode: UnitMode = selectedProd?.unitMode ?? "each";
+  const selectedCostUnitLabel =
+    selectedUnitMode === "weight_g" ? "kg" : selectedUnitMode === "volume_ml" ? "L" : "unit";
   const paidUnits = paidCases * caseQty;
   const freeUnits = freeBonusCases * caseQty;
   const parsedInvoice = Number(invoiceTotalUsd);
   const invoiceCents = Number.isFinite(parsedInvoice) && parsedInvoice >= 0 ? Math.round(parsedInvoice * 100) : 0;
-  const effectiveUnitCost = computeEffectiveUnitCostCents(invoiceCents, paidUnits, freeUnits);
-  const paidOnlyCost = paidUnits > 0 ? Math.round(invoiceCents / paidUnits) : 0;
+  const effectiveUnitCost = computeEffectiveUnitCostCents(
+    invoiceCents,
+    paidUnits,
+    freeUnits,
+    selectedUnitMode
+  );
+  const paidOnlyCost = computeEffectiveUnitCostCents(invoiceCents, paidUnits, 0, selectedUnitMode);
 
   const handleApplySuggestedPrice = async (alertId: string, sku: string) => {
     if (busyAction) return;
@@ -351,12 +367,13 @@ export function OperationsView({
       });
       const linkedLabel = linkedPo ? ` against ${linkedPo.poNumber}` : "";
       setLinkedPo(null);
+      pinnedProductRef.current = null;
       setInvoiceNo(
         `INV-${new Date().getFullYear()}-${String(Math.floor(10000 + Math.random() * 89999))}`
       );
       const varianceCount = res.variancesCreated ?? res.variancesDetected ?? 0;
       setFeedback(
-        `Posted GRN${linkedLabel} (+${paidUnits + freeUnits} base units added to ledger, effective cost ${formatMoney(effectiveUnitCost)}/unit). Margin alerts: ${res.marginAlertsTriggered}${varianceCount ? `, 3-way variances detected: ${varianceCount}` : ""}.`
+        `Posted GRN${linkedLabel} (+${paidUnits + freeUnits} base units added to ledger, effective cost ${formatMoney(effectiveUnitCost)}/${selectedCostUnitLabel}). Margin alerts: ${res.marginAlertsTriggered}${varianceCount ? `, 3-way variances detected: ${varianceCount}` : ""}.`
       );
       await refreshAfterMutation();
     } catch (err) {
@@ -367,6 +384,16 @@ export function OperationsView({
   };
 
   const handleReceiveAgainstPo = (draft: ReceiveAgainstPoDraft) => {
+    const pinnedPick: ProductPick = {
+      id: draft.productId,
+      sku: draft.sku,
+      name: draft.productName,
+      primarySellPriceCents: 0,
+    };
+    pinnedProductRef.current = pinnedPick;
+    setProductOptions((prev) =>
+      prev.some((p) => p.id === draft.productId) ? prev : [pinnedPick, ...prev]
+    );
     setLinkedPo({ id: draft.poId, poNumber: draft.poNumber });
     setSupplierId(draft.supplierId);
     setSelectedProdId(draft.productId);
@@ -663,7 +690,7 @@ export function OperationsView({
                   <input
                     type="file"
                     accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv"
-                    style={{ display: "none" }}
+                    className="sr-only"
                     disabled={scanningInvoice}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
@@ -1005,11 +1032,11 @@ export function OperationsView({
                     </strong>
                   </div>
                   <div className="total-row">
-                    <span>Invoice Cost / Paid Unit</span>
+                    <span>Invoice Cost / Paid {selectedCostUnitLabel}</span>
                     <span className="mono">{formatMoney(paidOnlyCost)}</span>
                   </div>
                   <div className="total-row" style={{ color: "var(--accent-primary-ink)", fontWeight: 700 }}>
-                    <span>True Effective Unit Cost (incl. Free Cases)</span>
+                    <span>True Effective Cost / {selectedCostUnitLabel} (incl. Free Cases)</span>
                     <span className="mono">{formatMoney(effectiveUnitCost)}</span>
                   </div>
                 </div>

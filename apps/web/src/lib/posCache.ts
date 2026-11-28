@@ -106,6 +106,7 @@ export interface QueuedPosSale {
     qtyPacks: number;
     weightGrams?: number | null;
     tareGrams?: number | null;
+    embeddedPriceCents?: number | null;
     unitPriceCents: number;
     unitCostCents: number;
     discountCents: number;
@@ -370,11 +371,29 @@ export function removeDeadLetterSale(
  * Recompute line discounts, VAT, and totals without a rejected/expired coupon,
  * and adjust non-intent-locked tender legs so `SUM(payments) === grandTotalCents`.
  */
+function resolveEvalHourInTimezone(date: Date, storeTimezone?: string): number {
+  if (storeTimezone) {
+    try {
+      const hourStr = new Intl.DateTimeFormat("en-US", {
+        timeZone: storeTimezone,
+        hour: "2-digit",
+        hourCycle: "h23",
+      }).format(date);
+      const parsed = Number.parseInt(hourStr, 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 23) return parsed;
+    } catch {
+      // Fallback to local clock hour if timezone identifier is unsupported
+    }
+  }
+  return date.getHours();
+}
+
 export function rebuildSaleWithoutCoupon(
   sale: QueuedPosSale,
   productsMap: Map<string, PosBootstrapSnapshot["products"][number]>,
   taxMap: Map<string, PosBootstrapSnapshot["taxRates"][number]>,
-  promos: PromotionRule[]
+  promos: PromotionRule[],
+  storeTimezone?: string
 ): QueuedPosSale {
   const cartLines: CartInputLine[] = sale.lines.map((l) => {
     const prod = productsMap.get(l.productId);
@@ -396,6 +415,7 @@ export function rebuildSaleWithoutCoupon(
       unitMode: prod?.unitMode ?? (isMeasured ? "weight_g" : "each"),
       weightGrams: l.weightGrams ?? null,
       tareGrams: l.tareGrams ?? 0,
+      embeddedPriceCents: l.embeddedPriceCents ?? null,
       unitPriceCents: l.unitPriceCents,
       unitCostCents: l.unitCostCents,
       taxRateBp: tax?.rateBp ?? l.taxRateBp,
@@ -407,7 +427,7 @@ export function rebuildSaleWithoutCoupon(
   const soldDate = new Date(sale.soldAt);
   const evalNow = Number.isNaN(soldDate.getTime()) ? new Date() : soldDate;
   const evaluated = evaluateCart(cartLines, promos, {
-    evalHour: evalNow.getHours(),
+    evalHour: resolveEvalHourInTimezone(evalNow, storeTimezone),
     evalNow,
     couponDiscountCents: 0,
   });
@@ -539,7 +559,22 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function loadPosCache(): Promise<PosBootstrapSnapshot | null> {
+let posCacheIdbChain: Promise<void> = Promise.resolve();
+
+function serializePosCacheOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = posCacheIdbChain.then(fn, fn);
+  posCacheIdbChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+export function loadPosCache(): Promise<PosBootstrapSnapshot | null> {
+  return serializePosCacheOp(_loadPosCacheUnlocked);
+}
+
+async function _loadPosCacheUnlocked(): Promise<PosBootstrapSnapshot | null> {
   let db: IDBDatabase | null = null;
   try {
     db = await openDb();
@@ -579,7 +614,12 @@ export async function loadPosCache(): Promise<PosBootstrapSnapshot | null> {
   }
 }
 
-export async function savePosCache(snapshot: PosBootstrapSnapshot): Promise<boolean> {
+export function savePosCache(snapshot: PosBootstrapSnapshot): Promise<boolean> {
+  if (!isValidPosSnapshot(snapshot)) return Promise.resolve(false);
+  return serializePosCacheOp(() => _savePosCacheUnlocked(snapshot));
+}
+
+async function _savePosCacheUnlocked(snapshot: PosBootstrapSnapshot): Promise<boolean> {
   if (!isValidPosSnapshot(snapshot)) return false;
   // Never persist wholesale avgCostCents into shared workstation IndexedDB
   const sanitizedSnapshot: PosBootstrapSnapshot = {
@@ -622,7 +662,11 @@ export async function savePosCache(snapshot: PosBootstrapSnapshot): Promise<bool
   }
 }
 
-export async function clearPosCache(): Promise<void> {
+export function clearPosCache(): Promise<void> {
+  return serializePosCacheOp(_clearPosCacheUnlocked);
+}
+
+async function _clearPosCacheUnlocked(): Promise<void> {
   let db: IDBDatabase | null = null;
   try {
     db = await openDb();

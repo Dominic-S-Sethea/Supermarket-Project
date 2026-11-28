@@ -60,9 +60,9 @@ export async function posRoutes(app: FastifyInstance) {
       const settings = await getOrCreateStoreSettings();
       const verRes = await db.execute(sql`
         SELECT
-          (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || count(*) FILTER (WHERE recalled = true)::text FROM products WHERE active = true) AS p_ver,
+          (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || count(*) FILTER (WHERE recalled = true)::text || ':' || coalesce(sum(avg_cost_cents)::text, '0') FROM products WHERE active = true) AS p_ver,
           (SELECT count(*)::text || ':' || coalesce(sum(pb.sell_price_cents)::text, '0') || ':' || coalesce(sum(pb.pack_qty)::text, '0') FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE p.active = true) AS b_ver,
-          (SELECT count(*)::text || ':' || coalesce(max(starts_at)::text, '') || ':' || coalesce(max(ends_at)::text, '') FROM promotions WHERE active = true) AS pr_ver,
+          (SELECT count(*)::text || ':' || coalesce(max(starts_at)::text, '') || ':' || coalesce(max(ends_at)::text, '') || ':' || coalesce(sum(coalesce(min_margin_guard_bp, 0))::text, '0') FROM promotions WHERE active = true) AS pr_ver,
           (SELECT count(*)::text FROM tax_rates) AS t_ver,
           (SELECT count(*)::text FROM categories) AS c_ver,
           (SELECT coalesce(max(computed_at)::text, '') FROM analytics_basket_rules) AS r_ver,
@@ -72,7 +72,7 @@ export async function posRoutes(app: FastifyInstance) {
       const etagHash = crypto
         .createHash("sha256")
         .update(
-          `pos|${vRow.p_ver}|${vRow.b_ver}|${vRow.pr_ver}|${vRow.t_ver}|${vRow.c_ver}|${vRow.r_ver}|${vRow.s_ver}`
+          `pos-v2|${vRow.p_ver}|${vRow.b_ver}|${vRow.pr_ver}|${vRow.t_ver}|${vRow.c_ver}|${vRow.r_ver}|${vRow.s_ver}`
         )
         .digest("hex")
         .slice(0, 24);
@@ -85,7 +85,7 @@ export async function posRoutes(app: FastifyInstance) {
         return reply.status(304).send();
       }
 
-      const [prods, bcs, promos, taxes, cats, rules] = await Promise.all([
+      const [prodsRaw, bcs, promos, taxes, cats, rules] = await Promise.all([
         db
           .select({
             id: products.id,
@@ -105,6 +105,7 @@ export async function posRoutes(app: FastifyInstance) {
             recallReason: products.recallReason,
             requiresAgeCheck: products.requiresAgeCheck,
             aisleLocation: products.aisleLocation,
+            avgCostCents: products.avgCostCents,
           })
           .from(products)
           .where(eq(products.active, true)),
@@ -138,6 +139,43 @@ export async function posRoutes(app: FastifyInstance) {
           .limit(65),
       ]);
 
+      // Pre-compute opaque per-product minimum net unit price floors for active promotions with
+      // minMarginGuardBp so POS terminals enforce exact margin-guard clamping without receiving avgCostCents (FE-02)
+      const enrichedPromos = promos.map((pr) => {
+        const rulesObj = (pr.rulesJson ?? {}) as Record<string, unknown>;
+        if (pr.minMarginGuardBp === null || pr.minMarginGuardBp === undefined) {
+          return pr;
+        }
+        const denom = Math.max(1, 10000 - pr.minMarginGuardBp);
+        const prodIdSet = Array.isArray(rulesObj.productIds)
+          ? new Set((rulesObj.productIds as unknown[]).map(String))
+          : null;
+        const catIdSet = Array.isArray(rulesObj.categoryIds)
+          ? new Set((rulesObj.categoryIds as unknown[]).map(String))
+          : null;
+        const hasScope = Boolean((prodIdSet && prodIdSet.size > 0) || (catIdSet && catIdSet.size > 0));
+        const minNetUnitCentsByProduct: Record<string, number> = {};
+        for (const p of prodsRaw) {
+          if (p.avgCostCents <= 0) continue;
+          if (
+            hasScope &&
+            !(prodIdSet?.has(p.id) || catIdSet?.has(p.categoryId))
+          ) {
+            continue;
+          }
+          minNetUnitCentsByProduct[p.id] = Math.ceil((p.avgCostCents * 10000) / denom);
+        }
+        return {
+          ...pr,
+          rulesJson: {
+            ...rulesObj,
+            minNetUnitCentsByProduct,
+          },
+        };
+      });
+
+      const prods = prodsRaw.map(({ avgCostCents: _cost, ...pub }) => pub);
+
       return {
         syncedAt: new Date().toISOString(),
         productCount: prods.length,
@@ -145,7 +183,7 @@ export async function posRoutes(app: FastifyInstance) {
         storeSettings: settings,
         products: prods,
         barcodes: bcs,
-        promotions: promos,
+        promotions: enrichedPromos,
         taxRates: taxes,
         categories: cats,
         basketRules: rules,
@@ -207,16 +245,14 @@ export async function posRoutes(app: FastifyInstance) {
         });
       }
 
-      if (payload.kind === "sale") {
-        const bounds = validateSoldAtBounds(
-          payload.soldAt,
-          Date.now(),
-          env.posMaxBackdateHours,
-          env.posMaxFutureSkewSec
-        );
-        if (!bounds.ok) {
-          return reply.status(400).send({ error: bounds.error });
-        }
+      const bounds = validateSoldAtBounds(
+        payload.soldAt,
+        Date.now(),
+        env.posMaxBackdateHours,
+        env.posMaxFutureSkewSec
+      );
+      if (!bounds.ok) {
+        return reply.status(400).send({ error: bounds.error });
       }
 
       // Verify referenced products, barcodes, and authoritative cost/price/tax/age/recall/weight metadata
@@ -227,6 +263,7 @@ export async function posRoutes(app: FastifyInstance) {
             id: products.id,
             sku: products.sku,
             name: products.name,
+            active: products.active,
             categoryId: products.categoryId,
             unitMode: products.unitMode,
             pluCode: products.pluCode,
@@ -285,7 +322,12 @@ export async function posRoutes(app: FastifyInstance) {
         const meta = prodMetaMap.get(l.productId)!;
         if (meta.requiresAgeCheck) cartRequiresAgeCheck = true;
 
-        // Hard food-safety recall block across every checkout lane
+        // Hard food-safety recall & inactive-SKU block across every checkout lane
+        if (payload.kind === "sale" && !meta.active) {
+          return reply.status(409).send({
+            error: `Product ${meta.sku} (${meta.name}) is inactive and cannot be sold.`,
+          });
+        }
         if (payload.kind === "sale" && meta.recalled) {
           return reply.status(409).send({
             error: `FOOD-SAFETY RECALL BLOCK: ${meta.sku} (${meta.name}) is recalled (${meta.recallReason ?? "Do not sell"}).`,
@@ -321,6 +363,11 @@ export async function posRoutes(app: FastifyInstance) {
           }
 
           if (isMeasured) {
+            if (l.qtyPacks !== 1) {
+              return reply.status(400).send({
+                error: `Measured product ${meta.sku} must have qtyPacks = 1 (encode total measure in weightGrams).`,
+              });
+            }
             if (scaleParsed?.kind === "weight" && scaleParsed.weightGrams) {
               effectiveWeightGrams = scaleParsed.weightGrams;
             } else if (
@@ -494,9 +541,9 @@ export async function posRoutes(app: FastifyInstance) {
       let totalCostCents = normalizedLines.reduce((s, l) => s + l.lineCostCents, 0);
 
       const paidTotalCents = payload.payments.reduce((s, p) => s + p.amountCents, 0);
-      if (payload.kind === "sale" && paidTotalCents < totalCents) {
+      if (payload.kind === "sale" && paidTotalCents !== totalCents) {
         return reply.status(400).send({
-          error: `Payment total (${paidTotalCents}c) is less than sale total (${totalCents}c).`,
+          error: `Applied payment total (${paidTotalCents}c) must equal sale total (${totalCents}c); represent cash over-tender via tenderedCents and changeCents.`,
         });
       }
       if (payload.kind !== "sale" && paidTotalCents !== totalCents) {
@@ -505,15 +552,46 @@ export async function posRoutes(app: FastifyInstance) {
         });
       }
 
+      if (payload.kind === "sale") {
+        for (const p of payload.payments) {
+          if (p.method === "voucher" || p.method === "store_credit") {
+            if (!p.externalRef || p.externalRef.trim().length < 3) {
+              return reply.status(400).send({
+                error: `Payment method "${p.method}" requires an externalRef voucher/credit code (min 3 chars).`,
+              });
+            }
+            if (!["owner", "manager"].includes(actor.role) && !payload.supervisorOverrideId) {
+              return reply.status(403).send({
+                error: `Payment method "${p.method}" requires manager/owner role or a verified supervisorOverrideId.`,
+              });
+            }
+          }
+          if (
+            p.method === "mobile_pay" &&
+            !p.paymentIntentId &&
+            (!p.externalRef || p.externalRef.trim().length < 3)
+          ) {
+            return reply.status(400).send({
+              error: `Payment method "mobile_pay" requires a paymentIntentId or externalRef transaction reference.`,
+            });
+          }
+        }
+      }
+
       let customerSegment: string | null = null;
       if (payload.customerId) {
         const [cust] = await db
-          .select({ id: customers.id, rfmSegment: customers.rfmSegment })
+          .select({ id: customers.id, phone: customers.phone, rfmSegment: customers.rfmSegment })
           .from(customers)
           .where(eq(customers.id, payload.customerId))
           .limit(1);
         if (!cust) {
           return reply.status(404).send({ error: "Referenced customerId not found." });
+        }
+        if (payload.kind === "sale" && cust.phone.startsWith("ANON-")) {
+          return reply.status(400).send({
+            error: "Cannot attach an anonymized customer record to a new sale.",
+          });
         }
         customerSegment = cust.rfmSegment;
       }
@@ -541,6 +619,9 @@ export async function posRoutes(app: FastifyInstance) {
 
       try {
         await db.transaction(async (tx) => {
+          // Serialize concurrent idempotent retries for the same client sale UUID before locking coupons/intents/shifts (BD-07)
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${payload.id}, 0))`);
+
           let effectiveCustomerId: string | null =
             payload.kind === "sale" ? (payload.customerId ?? null) : null;
           let pointsToRestore = 0;
@@ -562,15 +643,17 @@ export async function posRoutes(app: FastifyInstance) {
           }
 
           if (payload.shiftId) {
+            // FOR SHARE prevents concurrent POST /api/pos/shifts/close (FOR UPDATE) from closing this shift mid-sale (BD-06)
             const [refShift] = await tx
               .select({
                 id: posShifts.id,
                 registerCode: posShifts.registerCode,
+                cashierUserId: posShifts.cashierUserId,
                 closedAt: posShifts.closedAt,
               })
               .from(posShifts)
               .where(eq(posShifts.id, payload.shiftId))
-              .limit(1);
+              .for("share");
             if (!refShift) {
               txRejection = { status: 404, message: "Referenced shiftId was not found." };
               return;
@@ -586,6 +669,17 @@ export async function posRoutes(app: FastifyInstance) {
               txRejection = {
                 status: 409,
                 message: `Referenced shift belongs to register "${refShift.registerCode}", not "${payload.registerCode}".`,
+              };
+              return;
+            }
+            if (
+              actor.role === "cashier" &&
+              refShift.cashierUserId &&
+              refShift.cashierUserId !== actor.id
+            ) {
+              txRejection = {
+                status: 403,
+                message: "Cashiers cannot attach sales to another cashier's shift.",
               };
               return;
             }
@@ -768,6 +862,32 @@ export async function posRoutes(app: FastifyInstance) {
               }
             }
 
+            // Voids MUST reverse 100% of original receipt lines, quantities, and total (partial reversals must use kind="refund") (BD-02)
+            if (payload.kind === "void") {
+              let fullVoidMatch = reqAgg.size === origAgg.size && totalCents === orig.totalCents;
+              if (fullVoidMatch) {
+                for (const [key, origItem] of origAgg.entries()) {
+                  const reqItem = reqAgg.get(key);
+                  if (
+                    !reqItem ||
+                    reqItem.qtyPacks !== origItem.qtyPacks ||
+                    reqItem.baseUnitsSold !== origItem.baseUnitsSold
+                  ) {
+                    fullVoidMatch = false;
+                    break;
+                  }
+                }
+              }
+              if (!fullVoidMatch) {
+                txRejection = {
+                  status: 400,
+                  message:
+                    'A "void" must reverse 100% of the original receipt items and total; use kind="refund" for partial returns.',
+                };
+                return;
+              }
+            }
+
             const priorRefundedTotalCents = priorRefunds.reduce((s, r) => s + r.totalCents, 0);
             if (priorRefundedTotalCents + totalCents > orig.totalCents) {
               txRejection = {
@@ -777,50 +897,61 @@ export async function posRoutes(app: FastifyInstance) {
               return;
             }
 
-            if (effectiveCustomerId) {
-              const origLoyaltyRows = await tx
-                .select({ amountCents: salePayments.amountCents })
+            // Enforce loyalty-points reversal tender parity so loyalty-paid sales cannot be laundered to cash or 2x refunded (BD-03)
+            const origPaymentRows = await tx
+              .select({ method: salePayments.method, amountCents: salePayments.amountCents })
+              .from(salePayments)
+              .where(eq(salePayments.saleId, orig.id));
+            const origLoyaltyRedeemed = origPaymentRows
+              .filter((r) => r.method === "loyalty_points")
+              .reduce((s, r) => s + Number(r.amountCents ?? 0), 0);
+            const origNonLoyaltyPaid = origPaymentRows
+              .filter((r) => r.method !== "loyalty_points")
+              .reduce((s, r) => s + Number(r.amountCents ?? 0), 0);
+
+            const revLoyaltyCents = payload.payments
+              .filter((p) => p.method === "loyalty_points")
+              .reduce((s, p) => s + p.amountCents, 0);
+            const revNonLoyaltyCents = totalCents - revLoyaltyCents;
+
+            let priorLoyaltyRefunded = 0;
+            let priorNonLoyaltyRefunded = 0;
+            if (priorRefundIds.length > 0) {
+              const priorPayRows = await tx
+                .select({ method: salePayments.method, amountCents: salePayments.amountCents })
                 .from(salePayments)
-                .where(
-                  and(
-                    eq(salePayments.saleId, orig.id),
-                    eq(salePayments.method, "loyalty_points")
-                  )
-                );
-              const origLoyaltyRedeemed = origLoyaltyRows.reduce(
-                (s, r) => s + Number(r.amountCents ?? 0),
-                0
-              );
-              if (origLoyaltyRedeemed > 0) {
-                let alreadyRestored = 0;
-                if (priorRefundIds.length > 0) {
-                  const priorRestoreRows = await tx
-                    .select({ pointsDelta: loyaltyLedger.pointsDelta })
-                    .from(loyaltyLedger)
-                    .where(
-                      and(
-                        inArray(loyaltyLedger.saleId, priorRefundIds),
-                        eq(loyaltyLedger.reason, "refund_restore")
-                      )
-                    );
-                  alreadyRestored = priorRestoreRows.reduce(
-                    (s, r) => s + Math.max(0, Number(r.pointsDelta ?? 0)),
-                    0
-                  );
-                }
-                const remainingRestorable = Math.max(0, origLoyaltyRedeemed - alreadyRestored);
-                if (
-                  payload.kind === "void" ||
-                  priorRefundedTotalCents + totalCents >= orig.totalCents
-                ) {
-                  pointsToRestore = remainingRestorable;
-                } else if (orig.totalCents > 0) {
-                  pointsToRestore = Math.min(
-                    remainingRestorable,
-                    Math.round((origLoyaltyRedeemed * totalCents) / orig.totalCents)
-                  );
+                .where(inArray(salePayments.saleId, priorRefundIds));
+              for (const pr of priorPayRows) {
+                if (pr.method === "loyalty_points") {
+                  priorLoyaltyRefunded += Number(pr.amountCents ?? 0);
+                } else {
+                  priorNonLoyaltyRefunded += Number(pr.amountCents ?? 0);
                 }
               }
+            }
+
+            const remainingLoyaltyRefundable = Math.max(0, origLoyaltyRedeemed - priorLoyaltyRefunded);
+            const remainingNonLoyaltyRefundable = Math.max(
+              0,
+              origNonLoyaltyPaid - priorNonLoyaltyRefunded
+            );
+
+            if (revLoyaltyCents > remainingLoyaltyRefundable) {
+              txRejection = {
+                status: 400,
+                message: `Loyalty points reversal (${revLoyaltyCents}c) exceeds remaining refundable loyalty tender (${remainingLoyaltyRefundable}c).`,
+              };
+              return;
+            }
+            if (revNonLoyaltyCents > remainingNonLoyaltyRefundable) {
+              txRejection = {
+                status: 400,
+                message: `Non-loyalty refund (${revNonLoyaltyCents}c) exceeds remaining non-loyalty paid amount (${remainingNonLoyaltyRefundable}c); loyalty-paid amounts must be refunded via method="loyalty_points".`,
+              };
+              return;
+            }
+            if (effectiveCustomerId && revLoyaltyCents > 0) {
+              pointsToRestore = revLoyaltyCents;
             }
 
             totalCostCents = normalizedLines.reduce((s, l) => s + l.lineCostCents, 0);
@@ -1009,6 +1140,13 @@ export async function posRoutes(app: FastifyInstance) {
                 };
                 return;
               }
+              if (intent.registerCode !== payload.registerCode) {
+                txRejection = {
+                  status: 403,
+                  message: `Payment intent ${intent.billReference} belongs to register "${intent.registerCode}", not "${payload.registerCode}".`,
+                };
+                return;
+              }
             }
           }
 
@@ -1063,7 +1201,21 @@ export async function posRoutes(app: FastifyInstance) {
               };
               return;
             }
-            if (ov.consumedBySaleId) {
+            if (ov.registerCode !== payload.registerCode) {
+              txRejection = {
+                status: 403,
+                message: `Supervisor override token belongs to register "${ov.registerCode}", not "${payload.registerCode}".`,
+              };
+              return;
+            }
+            if (ov.actionType === "no_sale_drawer" || ov.actionType === "cash_drop") {
+              txRejection = {
+                status: 400,
+                message: `A ${ov.actionType} supervisor override cannot be attached to a sale receipt.`,
+              };
+              return;
+            }
+            if (ov.consumedBySaleId || ov.consumedAt) {
               txRejection = {
                 status: 409,
                 message: "Supervisor override token has already been consumed.",
@@ -1169,7 +1321,7 @@ export async function posRoutes(app: FastifyInstance) {
               changeCents: p.changeCents ?? 0,
               externalRef: p.externalRef ?? null,
               paymentIntentId: payload.kind === "sale" ? (p.paymentIntentId ?? null) : null,
-              currencyCode: p.currencyCode ?? "USD",
+              currencyCode: p.currencyCode ?? storeSettingsRow.primaryCurrency ?? "USD",
               foreignAmount: p.foreignAmount ?? null,
               fxRateUsed: p.fxRateUsed ?? null,
             }))
@@ -1352,7 +1504,7 @@ export async function posRoutes(app: FastifyInstance) {
                   .select()
                   .from(inventoryBatches)
                   .where(inArray(inventoryBatches.id, batchIds))
-                  .orderBy(asc(inventoryBatches.id))
+                  .orderBy(asc(inventoryBatches.bestBeforeDate), asc(inventoryBatches.id))
                   .for("update");
                 const batchById = new Map(lockedBatches.map((b) => [b.id, b]));
 

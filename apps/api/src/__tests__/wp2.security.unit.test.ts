@@ -2,10 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { generateUuidV7, PosSaleUploadSchema } from "@supermarket/shared";
 import { afterEach, describe, expect, it } from "vitest";
+import { isPrivateOrLoopbackIp, parseTrustProxy } from "../config/env.js";
 import { assertSafeToSeed } from "../db/seed.js";
 import {
   escapeLikePattern,
+  getDateAndHourInTimezone,
   getHourInTimezone,
+  parseCsvRows,
   validateSoldAtBounds,
 } from "../lib/helpers.js";
 import {
@@ -117,5 +120,31 @@ describe("WP-2 security, migration 0003, lockout & POS bounds checks", () => {
     ]) {
       expect(sqlText).toContain(marker);
     }
+  });
+
+  it("hardens TRUST_PROXY against public IP spoofing, resolves store-local date/hour, and strips UTF-8 BOM in CSV parsing", () => {
+    expect(parseTrustProxy(undefined, true)).toBe("loopback");
+    expect(parseTrustProxy("false", true)).toBe(false);
+    expect(isPrivateOrLoopbackIp("127.0.0.1")).toBe(true);
+    expect(isPrivateOrLoopbackIp("10.0.1.5")).toBe(true);
+    expect(isPrivateOrLoopbackIp("172.18.0.2")).toBe(true);
+    expect(isPrivateOrLoopbackIp("192.168.1.20")).toBe(true);
+    expect(isPrivateOrLoopbackIp("8.8.8.8")).toBe(false);
+
+    const hopFn = parseTrustProxy("2", true);
+    expect(typeof hopFn).toBe("function");
+    if (typeof hopFn === "function") {
+      expect(hopFn("172.18.0.2", 0)).toBe(true);
+      expect(hopFn("10.0.0.5", 1)).toBe(true);
+      expect(hopFn("10.0.0.5", 2)).toBe(false);
+      expect(hopFn("203.0.113.99", 0)).toBe(false);
+    }
+
+    const dh = getDateAndHourInTimezone(new Date("2026-11-28T18:30:00.000Z"), "Asia/Phnom_Penh");
+    expect(dh).toEqual({ dateStr: "2026-11-29", hour: 1 });
+
+    const bomRows = parseCsvRows("\uFEFFsku,name\nBEV-001,Water");
+    expect(bomRows[0][0]).toBe("sku");
+    expect(bomRows[1]).toEqual(["BEV-001", "Water"]);
   });
 });

@@ -4,12 +4,20 @@ import { generateUuidV7, ParkBasketSchema } from "@supermarket/shared";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { getPgErrorCode } from "../app.js";
-import { auditLogs, db, parkedBaskets } from "../db/index.js";
+import { env } from "../config/env.js";
+import { auditLogs, customers, db, parkedBaskets } from "../db/index.js";
 import { requireRole } from "../plugins/auth.js";
+import { createRateLimiter } from "../plugins/security.js";
 
 const UuidSchema = z.string().uuid();
 
 export async function posParkedRoutes(app: FastifyInstance) {
+  const parkBasketLimiter = createRateLimiter({
+    keyPrefix: "pos_park",
+    windowMs: 60_000,
+    max: env.isTest ? 200 : 30,
+  });
+
   app.get(
     "/api/pos/parked-baskets",
     { preHandler: [requireRole(["owner", "manager", "cashier"])] },
@@ -26,7 +34,7 @@ export async function posParkedRoutes(app: FastifyInstance) {
 
   app.post(
     "/api/pos/parked-baskets",
-    { preHandler: [requireRole(["owner", "manager", "cashier"])] },
+    { preHandler: [requireRole(["owner", "manager", "cashier"]), parkBasketLimiter] },
     async (req, reply) => {
       const parsed = ParkBasketSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -133,13 +141,37 @@ export async function posParkedRoutes(app: FastifyInstance) {
           detailsJson: { holdCode: recalled.holdCode, recalledBy: actor.fullName },
         });
 
-        return { status: 200 as const, basket: recalled };
+        let customer: {
+          id: string;
+          fullName: string;
+          phone: string;
+          pointsBalance: number;
+          rfmSegment: string;
+        } | null = null;
+        if (recalled.customerId) {
+          const [c] = await tx
+            .select({
+              id: customers.id,
+              fullName: customers.fullName,
+              phone: customers.phone,
+              pointsBalance: customers.pointsBalance,
+              rfmSegment: customers.rfmSegment,
+            })
+            .from(customers)
+            .where(eq(customers.id, recalled.customerId))
+            .limit(1);
+          if (c && !c.phone.startsWith("ANON-")) {
+            customer = c;
+          }
+        }
+
+        return { status: 200 as const, basket: recalled, customer };
       });
 
       if (outcome.status !== 200) {
         return reply.status(outcome.status).send({ error: outcome.error });
       }
-      return { basket: outcome.basket };
+      return { basket: outcome.basket, customer: outcome.customer };
     }
   );
 

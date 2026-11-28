@@ -1,6 +1,10 @@
 import { GoogleGenAI } from "@google/genai";
 import { env } from "../config/env.js";
 import { COPILOT_TOOLS, executeCopilotTool, type CopilotToolContext } from "./tools.js";
+import { sanitizeMetricsForExternalAi } from "./triage.js";
+
+const MAX_TOOL_CALLS_PER_ROUND = 8;
+const MAX_TOOL_CALLS_PER_TURN = 20;
 
 const SYSTEM_INSTRUCTION = `You are SupermarketOS Copilot, an analytical retail operations AI embedded inside a 3,120+ SKU packaged-goods supermarket platform.
 Rules:
@@ -40,10 +44,17 @@ export function sanitizeGeminiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const redacted = raw
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED_KEY]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/("?(?:api[_-]?key|token|authorization)"?\s*[:=]\s*"?)[^\s&"',}]+/gi, "$1[REDACTED]")
     .replace(/(api[_-]?key|token|key)=[^\s&"']+/gi, "$1=[REDACTED]")
     .replace(/\s+/g, " ")
     .trim();
   return redacted.length > 140 ? `${redacted.slice(0, 137)}...` : redacted || "upstream error";
+}
+
+function serializeToolResultForExternalAi(result: Record<string, unknown>): string {
+  const safe = env.aiRedactStaffPii ? sanitizeMetricsForExternalAi(result, true) : result;
+  return JSON.stringify(safe);
 }
 
 function createAbortError(message = "Aborted"): Error {
@@ -214,17 +225,22 @@ async function runGeminiInteractionsTurn(
     signal
   );
 
+  let totalToolCalls = 0;
   for (let round = 0; round < 6; round++) {
     if (signal?.aborted) throw createAbortError("Copilot turn aborted");
-    const fnCalls = (interaction.steps ?? []).filter(
-      (s): s is Extract<NonNullable<typeof interaction.steps>[number], { type: "function_call" }> =>
-        s.type === "function_call"
-    );
-    if (fnCalls.length === 0) break;
+    const fnCalls = (interaction.steps ?? [])
+      .filter(
+        (s): s is Extract<NonNullable<typeof interaction.steps>[number], { type: "function_call" }> =>
+          s.type === "function_call"
+      )
+      .slice(0, MAX_TOOL_CALLS_PER_ROUND);
+    if (fnCalls.length === 0 || totalToolCalls >= MAX_TOOL_CALLS_PER_TURN) break;
 
     const resultsInput: Record<string, unknown>[] = [];
     for (const fc of fnCalls) {
       if (signal?.aborted) throw createAbortError("Copilot turn aborted");
+      if (totalToolCalls >= MAX_TOOL_CALLS_PER_TURN) break;
+      totalToolCalls++;
       const args = (fc.arguments ?? {}) as Record<string, unknown>;
       const result = await executeCopilotTool(fc.name, args, ctx);
       toolTraces.push({
@@ -242,7 +258,7 @@ async function runGeminiInteractionsTurn(
         type: "function_result",
         call_id: fc.id,
         name: fc.name,
-        result: JSON.stringify(result),
+        result: serializeToolResultForExternalAi(result),
       };
       resultsInput.push(resultBlock);
       statelessHistory.push(callBlock, resultBlock);
@@ -298,6 +314,7 @@ async function runGeminiInteractionsTurnStream(
     : (statelessHistory as unknown as InteractionInput);
   let fullText = "";
 
+  let totalToolCalls = 0;
   for (let round = 0; round < 6; round++) {
     if (signal?.aborted) throw createAbortError("Copilot stream aborted");
     let roundInteractionId: string | null = null;
@@ -333,6 +350,7 @@ async function runGeminiInteractionsTurnStream(
             (s): s is Extract<NonNullable<typeof steps>[number], { type: "function_call" }> =>
               s.type === "function_call"
           )
+          .slice(0, MAX_TOOL_CALLS_PER_ROUND)
           .map((fc) => ({
             id: fc.id,
             name: fc.name,
@@ -342,11 +360,13 @@ async function runGeminiInteractionsTurnStream(
     }
 
     if (storeInteractions && roundInteractionId) currentPrevId = roundInteractionId;
-    if (roundFnCalls.length === 0) break;
+    if (roundFnCalls.length === 0 || totalToolCalls >= MAX_TOOL_CALLS_PER_TURN) break;
 
     const resultsInput: Record<string, unknown>[] = [];
     for (const fc of roundFnCalls) {
       if (signal?.aborted) throw createAbortError("Copilot stream aborted");
+      if (totalToolCalls >= MAX_TOOL_CALLS_PER_TURN) break;
+      totalToolCalls++;
       emit({ type: "tool_call", tool: fc.name, args: fc.arguments });
       const result = await executeCopilotTool(fc.name, fc.arguments, ctx);
       const summary = summarizeToolResult(fc.name, result);
@@ -362,7 +382,7 @@ async function runGeminiInteractionsTurnStream(
         type: "function_result",
         call_id: fc.id,
         name: fc.name,
-        result: JSON.stringify(result),
+        result: serializeToolResultForExternalAi(result),
       };
       resultsInput.push(resultBlock);
       statelessHistory.push(callBlock, resultBlock);

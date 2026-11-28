@@ -29,6 +29,31 @@ services:
           memory: 1024M
           cpus: "1.5"
 
+  migrate:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    command: ["node", "apps/api/dist/db/migrateProd.js"]
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET (>= 32 chars) in .env}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-supermarket}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-supermarket_os}
+
   analytics:
     build:
       context: ..
@@ -44,12 +69,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: ${POSTGRES_USER:-supermarket}
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       PGDATABASE: ${POSTGRES_DB:-supermarket_os}
+      STORE_TIMEZONE: ${STORE_TIMEZONE:-Asia/Phnom_Penh}
       ANALYTICS_WORKER_HOST: 0.0.0.0
       ANALYTICS_WORKER_PORT: 8090
       ANALYTICS_WORKER_TOKEN: ${ANALYTICS_WORKER_TOKEN:?Set ANALYTICS_WORKER_TOKEN in .env}
@@ -76,6 +104,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       analytics:
         condition: service_healthy
     environment:
@@ -94,7 +124,14 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-1}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
+      STORE_TIMEZONE: ${STORE_TIMEZONE:-Asia/Phnom_Penh}
+      POS_MAX_BACKDATE_HOURS: ${POS_MAX_BACKDATE_HOURS:-72}
+      POS_MAX_FUTURE_SKEW_SEC: ${POS_MAX_FUTURE_SKEW_SEC:-300}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_COPILOT_MODEL: ${GEMINI_COPILOT_MODEL:-gemini-2.5-flash}
+      GEMINI_FAST_MODEL: ${GEMINI_FAST_MODEL:-gemini-2.5-flash-lite}
+      GEMINI_EMBED_MODEL: ${GEMINI_EMBED_MODEL:-gemini-embedding-001}
+      GEMINI_DECISION_MODEL: ${GEMINI_DECISION_MODEL:-gemini-2.5-flash-lite}
       GEMINI_STORE_INTERACTIONS: ${GEMINI_STORE_INTERACTIONS:-false}
       GEMINI_TIMEOUT_MS: ${GEMINI_TIMEOUT_MS:-25000}
       AI_REDACT_STAFF_PII: ${AI_REDACT_STAFF_PII:-true}
@@ -102,8 +139,9 @@ services:
       AI_ACTION_TTL_HOURS: ${AI_ACTION_TTL_HOURS:-24}
       ANALYTICS_WORKER_URL: http://analytics:8090
       ANALYTICS_WORKER_TOKEN: ${ANALYTICS_WORKER_TOKEN:?Set ANALYTICS_WORKER_TOKEN in .env}
-      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
-      ENABLE_OPENAPI_DOCS: ${ENABLE_OPENAPI_DOCS:-true}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set PAYMENT_WEBHOOK_SECRET in .env}
+      ENABLE_SANDBOX_PAYMENT_SIMULATION: ${ENABLE_SANDBOX_PAYMENT_SIMULATION:-false}
+      ENABLE_OPENAPI_DOCS: ${ENABLE_OPENAPI_DOCS:-false}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}
       PG_STATEMENT_TIMEOUT_MS: ${PG_STATEMENT_TIMEOUT_MS:-15000}
     healthcheck:

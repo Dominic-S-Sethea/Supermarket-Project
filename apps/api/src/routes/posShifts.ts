@@ -3,7 +3,15 @@ import { generateUuidV7 } from "@supermarket/shared";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getPgErrorCode } from "../app.js";
-import { auditLogs, db, posCashDrops, posShifts, salePayments, sales } from "../db/index.js";
+import {
+  auditLogs,
+  db,
+  posCashDrops,
+  posShifts,
+  salePayments,
+  sales,
+  supervisorOverrides,
+} from "../db/index.js";
 import { foldStockLedger } from "../lib/stockLedger.js";
 import { requireRole } from "../plugins/auth.js";
 
@@ -22,12 +30,22 @@ export async function posShiftRoutes(app: FastifyInstance) {
   app.get(
     "/api/pos/shifts",
     { preHandler: [requireRole(["owner", "manager", "cashier"])] },
-    async () => {
+    async (req) => {
+      const actor = req.authUser!;
+      const isCashier = actor.role === "cashier";
       const rows = await db
         .select()
         .from(posShifts)
+        .where(isCashier ? eq(posShifts.cashierUserId, actor.id) : undefined)
         .orderBy(desc(posShifts.openedAt))
         .limit(20);
+      if (isCashier) {
+        return {
+          shifts: rows.map(
+            ({ expectedCashCents: _e, varianceCents: _v, ...pub }) => pub
+          ),
+        };
+      }
       return { shifts: rows };
     }
   );
@@ -44,6 +62,21 @@ export async function posShiftRoutes(app: FastifyInstance) {
         .where(and(eq(posShifts.registerCode, registerCode), isNull(posShifts.closedAt)))
         .orderBy(desc(posShifts.openedAt))
         .limit(1);
+      if (
+        activeShift &&
+        req.authUser!.role === "cashier" &&
+        activeShift.cashierUserId &&
+        activeShift.cashierUserId !== req.authUser!.id
+      ) {
+        return {
+          shift: null,
+          ownedByOther: {
+            registerCode: activeShift.registerCode,
+            cashierName: activeShift.cashierName,
+            openedAt: activeShift.openedAt,
+          },
+        };
+      }
       return { shift: activeShift ?? null };
     }
   );
@@ -59,6 +92,7 @@ export async function posShiftRoutes(app: FastifyInstance) {
       const parsed = schema.safeParse(req.body ?? {});
       if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
 
+      const actor = req.authUser!;
       const findOpen = () =>
         db
           .select()
@@ -73,6 +107,15 @@ export async function posShiftRoutes(app: FastifyInstance) {
 
       const [existingOpen] = await findOpen();
       if (existingOpen) {
+        if (
+          actor.role === "cashier" &&
+          existingOpen.cashierUserId &&
+          existingOpen.cashierUserId !== actor.id
+        ) {
+          return reply.status(409).send({
+            error: `Register "${parsed.data.registerCode}" already has an open shift belonging to another staff member. Ask a manager to close it first.`,
+          });
+        }
         return existingOpen;
       }
 
@@ -82,8 +125,8 @@ export async function posShiftRoutes(app: FastifyInstance) {
           .values({
             id: generateUuidV7(),
             registerCode: parsed.data.registerCode,
-            cashierName: req.authUser!.fullName,
-            cashierUserId: req.authUser!.id,
+            cashierName: actor.fullName,
+            cashierUserId: actor.id,
             openingFloatCents: parsed.data.openingFloatCents,
           })
           .returning();
@@ -92,7 +135,18 @@ export async function posShiftRoutes(app: FastifyInstance) {
       } catch (err) {
         if (getPgErrorCode(err) === "23505") {
           const [raceExisting] = await findOpen();
-          if (raceExisting) return raceExisting;
+          if (raceExisting) {
+            if (
+              actor.role === "cashier" &&
+              raceExisting.cashierUserId &&
+              raceExisting.cashierUserId !== actor.id
+            ) {
+              return reply.status(409).send({
+                error: `Register "${parsed.data.registerCode}" already has an open shift belonging to another staff member. Ask a manager to close it first.`,
+              });
+            }
+            return raceExisting;
+          }
         }
         throw err;
       }
@@ -110,11 +164,20 @@ export async function posShiftRoutes(app: FastifyInstance) {
       const schema = z.object({
         amountCents: z.number().int().min(1).max(100_000_000),
         note: z.string().trim().max(240).optional(),
+        supervisorOverrideId: z.string().uuid().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
 
       const actor = req.authUser!;
+      const isSupervisor = actor.role === "owner" || actor.role === "manager";
+      if (!isSupervisor && !parsed.data.supervisorOverrideId) {
+        return reply.status(403).send({
+          error:
+            "Cash drops require a manager/owner or a verified supervisorOverrideId from /api/auth/verify-override.",
+        });
+      }
+
       const outcome = await db.transaction(async (tx) => {
         const [lockedShift] = await tx
           .select()
@@ -122,11 +185,55 @@ export async function posShiftRoutes(app: FastifyInstance) {
           .where(eq(posShifts.id, id))
           .for("update");
         if (!lockedShift) return { status: 404 as const, error: "Shift not found." };
+        if (!isSupervisor && lockedShift.cashierUserId && lockedShift.cashierUserId !== actor.id) {
+          return {
+            status: 403 as const,
+            error: "Cashiers cannot record cash drops on another cashier's shift.",
+          };
+        }
         if (lockedShift.closedAt !== null) {
           return {
             status: 409 as const,
             error: "Cannot record a cash drop on an already closed shift.",
           };
+        }
+
+        let approvedBySupervisor: string | null = null;
+        if (!isSupervisor && parsed.data.supervisorOverrideId) {
+          const [ov] = await tx
+            .select()
+            .from(supervisorOverrides)
+            .where(eq(supervisorOverrides.id, parsed.data.supervisorOverrideId))
+            .for("update");
+          if (!ov || ov.cashierUserId !== actor.id || ov.registerCode !== lockedShift.registerCode) {
+            return {
+              status: 403 as const,
+              error: "Invalid supervisor override for this cashier/register.",
+            };
+          }
+          if (ov.actionType !== "cash_drop") {
+            return {
+              status: 400 as const,
+              error: `Cash drop requires a "cash_drop" supervisor override (received "${ov.actionType}").`,
+            };
+          }
+          if (ov.consumedAt !== null || ov.consumedBySaleId !== null) {
+            return {
+              status: 409 as const,
+              error: "Supervisor override token has already been consumed.",
+            };
+          }
+          if (new Date(ov.expiresAt).getTime() <= Date.now()) {
+            return {
+              status: 409 as const,
+              error: "Supervisor override token has expired.",
+            };
+          }
+          await tx
+            .update(supervisorOverrides)
+            .set({ consumedAt: new Date() })
+            .where(eq(supervisorOverrides.id, ov.id));
+          approvedBySupervisor = ov.supervisorName;
         }
 
         const [drop] = await tx
@@ -135,7 +242,9 @@ export async function posShiftRoutes(app: FastifyInstance) {
             shiftId: lockedShift.id,
             registerCode: lockedShift.registerCode,
             amountCents: parsed.data.amountCents,
-            recordedBy: actor.fullName,
+            recordedBy: approvedBySupervisor
+              ? `${actor.fullName} (approved by ${approvedBySupervisor})`
+              : actor.fullName,
             recordedByUserId: actor.id,
             note: parsed.data.note ?? null,
           })
@@ -205,6 +314,16 @@ export async function posShiftRoutes(app: FastifyInstance) {
           return {
             status: 409 as const,
             error: `No open shift found for register ${parsed.data.registerCode}. Open a shift before closing Z-report.`,
+          };
+        }
+        if (
+          actor.role === "cashier" &&
+          openShift.cashierUserId &&
+          openShift.cashierUserId !== actor.id
+        ) {
+          return {
+            status: 403 as const,
+            error: "Cashiers can only close their own open shift. Ask a manager to close another cashier's lane.",
           };
         }
 

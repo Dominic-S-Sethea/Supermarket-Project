@@ -77,6 +77,8 @@ export function FreshProductionTab({
   const [submitting, setSubmitting] = useState(false);
 
   const [selectedRecipeId, setSelectedRecipeId] = useState("");
+  const selectedRecipeIdRef = useRef(selectedRecipeId);
+  selectedRecipeIdRef.current = selectedRecipeId;
   const [multiplier, setMultiplier] = useState(1);
   const [actualOutput, setActualOutput] = useState("10");
   const [trimWaste, setTrimWaste] = useState("0");
@@ -98,16 +100,16 @@ export function FreshProductionTab({
         if (signal?.aborted) return;
         setRecipes(res.recipes);
         setBatches(res.recentBatches);
-        setSelectedRecipeId((prev) => {
-          if (prev && res.recipes.some((r) => r.id === prev)) return prev;
+        const currentId = selectedRecipeIdRef.current;
+        if (!currentId || !res.recipes.some((r) => r.id === currentId)) {
           const first = res.recipes[0];
+          setSelectedRecipeId(first?.id ?? "");
           if (first) {
             setMultiplier(1);
             setActualOutput(String(first.expectedYieldBaseUnits));
             setTrimWaste("0");
           }
-          return first?.id ?? "";
-        });
+        }
       } catch (err) {
         if ((err as Error).name !== "AbortError") {
           onErrorRef.current(

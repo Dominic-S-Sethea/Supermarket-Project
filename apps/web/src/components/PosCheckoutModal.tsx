@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PaymentIntentDto, StoreSettingsDto } from "@supermarket/shared/dtos";
 import {
   convertFromSecondaryToPrimaryCents,
   convertToSecondaryCurrency,
   formatCurrency,
-  formatMoney,
   generateUuidV7,
+  isZeroDecimalCurrency,
 } from "@supermarket/shared/money";
 import {
   Banknote,
@@ -17,7 +17,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { apiGet, apiPost } from "../api";
+import { ApiError, apiGet, apiPost } from "../api";
 import type { CfdActiveQr } from "../lib/cfdChannel";
 import type { QueuedPosPayment } from "../lib/posCache";
 import { ModalDialog } from "./AccessibleDialog";
@@ -46,11 +46,12 @@ export function PosCheckoutModal({
   simulatedOffline: boolean;
   submittingSale: boolean;
   onActiveQrChange: (qr: CfdActiveQr | null) => void;
-  onFinalizeSale: (payments: QueuedPosPayment[]) => Promise<void>;
+  onFinalizeSale: (payments: QueuedPosPayment[]) => Promise<{ ok: boolean; error?: string } | void>;
   onClose: () => void;
 }) {
   const primaryCurrency = storeSettings?.primaryCurrency ?? "USD";
   const secondaryCurrency = storeSettings?.secondaryCurrency ?? "KHR";
+  const isSecondaryZeroDecimal = isZeroDecimalCurrency(secondaryCurrency);
   const fxRate = storeSettings?.secondaryFxRate ?? 4100;
   const roundingStep = storeSettings?.secondaryRoundingStep ?? 100;
 
@@ -73,6 +74,7 @@ export function PosCheckoutModal({
 
   // Card / Store Credit / Loyalty Points state
   const [otherAmountInput, setOtherAmountInput] = useState("");
+  const [otherRefInput, setOtherRefInput] = useState("");
   const [confirmCloseSettled, setConfirmCloseSettled] = useState(false);
 
   const wasOpenRef = useRef(false);
@@ -81,18 +83,68 @@ export function PosCheckoutModal({
   const qrReqSeqRef = useRef(0);
   const qrActionAbortRef = useRef<AbortController | null>(null);
 
-  const cancelPendingIntent = useCallback(
-    (intent: PaymentIntentDto | null) => {
-      if (!intent || intent.status !== "pending" || simulatedOffline) return;
-      void apiPost(`/api/pos/payment-intents/${intent.id}/cancel`, {}).catch(() => {});
-    },
-    [simulatedOffline]
-  );
+  async function cancelPendingIntent(
+    intent: PaymentIntentDto | null
+  ): Promise<{ settled: boolean }> {
+    if (!intent || intent.status !== "pending" || simulatedOffline) {
+      return { settled: false };
+    }
+    try {
+      await apiPost(`/api/pos/payment-intents/${intent.id}/cancel`, {});
+      return { settled: false };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          const latest = await apiGet<{ intent: PaymentIntentDto }>(
+            `/api/pos/payment-intents/${intent.id}`
+          );
+          if (isOpenRef.current && latest.intent.status === "paid") {
+            setActiveIntent(latest.intent);
+            onActiveQrChange({
+              intentId: latest.intent.id,
+              rail: latest.intent.rail,
+              displayAmount: latest.intent.displayAmount,
+              currencyCode: latest.intent.currencyCode,
+              billReference: latest.intent.billReference,
+              qrPayload: latest.intent.qrPayload,
+              status: latest.intent.status,
+              externalRef: latest.intent.externalRef,
+              expiresAt: latest.intent.expiresAt,
+            });
+            setLegs((prev) => {
+              if (prev.some((l) => l.paymentIntentId === latest.intent.id)) return prev;
+              return [
+                ...prev,
+                {
+                  id: generateUuidV7(),
+                  method:
+                    latest.intent.rail === "card_terminal" ? "card" : latest.intent.rail,
+                  amountCents: latest.intent.amountCents,
+                  tenderedCents: latest.intent.amountCents,
+                  changeCents: 0,
+                  externalRef: latest.intent.externalRef,
+                  paymentIntentId: latest.intent.id,
+                  currencyCode: latest.intent.currencyCode,
+                },
+              ];
+            });
+            setError(
+              "QR payment settled just before cancellation — added as a paid tender leg."
+            );
+            return { settled: true };
+          }
+        } catch {
+          // ignore follow-up fetch error
+        }
+      }
+      return { settled: false };
+    }
+  }
 
   const paidSoFarCents = legs.reduce((s, p) => s + p.amountCents, 0);
   const remainingCents = Math.max(0, grandTotalCents - paidSoFarCents);
   const remainingSecondary = secondaryCurrency
-    ? convertToSecondaryCurrency(remainingCents, fxRate, roundingStep)
+    ? convertToSecondaryCurrency(remainingCents, fxRate, roundingStep, isSecondaryZeroDecimal)
     : 0;
   const usedLoyaltyPts = legs
     .filter((l) => l.method === "loyalty_points")
@@ -122,6 +174,7 @@ export function PosCheckoutModal({
       setCashSecondaryInput("0");
       setQrAmountInput(remStr);
       setOtherAmountInput(remStr);
+      setOtherRefInput("");
       onActiveQrChange(null);
     }
   }, [open, initialTab, grandTotalCents, storeSettings?.defaultQrRail, onActiveQrChange]);
@@ -208,12 +261,15 @@ export function PosCheckoutModal({
     const amountCents = Math.round(parsedUsd * 100);
     if (!Number.isFinite(parsedUsd) || amountCents < 1 || amountCents > remainingCents) {
       setError(
-        `QR amount must be between $0.01 and remaining balance (${formatMoney(remainingCents)}).`
+        `QR amount must be between ${formatCurrency(1, primaryCurrency)} and remaining balance (${formatCurrency(remainingCents, primaryCurrency)}).`
       );
       return;
     }
     if (activeIntent?.status === "pending") {
-      cancelPendingIntent(activeIntent);
+      setQrBusy(true);
+      const cancelRes = await cancelPendingIntent(activeIntent);
+      setQrBusy(false);
+      if (cancelRes.settled) return;
     }
     qrActionAbortRef.current?.abort();
     const controller = new AbortController();
@@ -321,23 +377,34 @@ export function PosCheckoutModal({
 
   // Dual-currency cash preview
   const parsedPrimaryCash = Math.max(0, Math.round((Number(cashPrimaryInput) || 0) * 100));
-  const parsedSecondaryCash = Math.max(0, Math.round(Number(cashSecondaryInput) || 0));
+  const rawSecondaryCash = Number(cashSecondaryInput);
+  const parsedSecondaryCash =
+    Number.isFinite(rawSecondaryCash) && rawSecondaryCash > 0
+      ? isSecondaryZeroDecimal
+        ? Math.round(rawSecondaryCash)
+        : Math.round(rawSecondaryCash * 100)
+      : 0;
   const secondaryInPrimaryCents =
     secondaryCurrency && parsedSecondaryCash > 0
-      ? convertFromSecondaryToPrimaryCents(parsedSecondaryCash, fxRate)
+      ? convertFromSecondaryToPrimaryCents(parsedSecondaryCash, fxRate, isSecondaryZeroDecimal)
       : 0;
   const totalCashTenderedCents = parsedPrimaryCash + secondaryInPrimaryCents;
   const appliedCashCents = Math.min(remainingCents, totalCashTenderedCents);
   const cashChangePrimaryCents = Math.max(0, totalCashTenderedCents - appliedCashCents);
   const cashChangeSecondary =
     secondaryCurrency && cashChangePrimaryCents > 0
-      ? convertToSecondaryCurrency(cashChangePrimaryCents, fxRate, roundingStep)
+      ? convertToSecondaryCurrency(
+          cashChangePrimaryCents,
+          fxRate,
+          roundingStep,
+          isSecondaryZeroDecimal
+        )
       : 0;
 
   const handleApplyCash = () => {
     setError(null);
     if (appliedCashCents < 1) {
-      setError("Enter a positive USD or secondary-currency cash amount.");
+      setError(`Enter a positive ${primaryCurrency} or secondary-currency cash amount.`);
       return;
     }
     setLegs((prev) => [
@@ -361,7 +428,9 @@ export function PosCheckoutModal({
     setError(null);
     const parsed = Math.round((Number(otherAmountInput) || 0) * 100);
     if (parsed < 1 || parsed > remainingCents) {
-      setError(`Amount must be between $0.01 and ${formatMoney(remainingCents)}.`);
+      setError(
+        `Amount must be between ${formatCurrency(1, primaryCurrency)} and ${formatCurrency(remainingCents, primaryCurrency)}.`
+      );
       return;
     }
     if (method === "loyalty_points") {
@@ -371,11 +440,12 @@ export function PosCheckoutModal({
       }
       if (availableLoyaltyPts < parsed) {
         setError(
-          `Member has ${availableLoyaltyPts} unallocated pts (${formatMoney(availableLoyaltyPts)}), insufficient for ${formatMoney(parsed)}.`
+          `Member has ${availableLoyaltyPts} unallocated pts (${formatCurrency(availableLoyaltyPts, primaryCurrency)}), insufficient for ${formatCurrency(parsed, primaryCurrency)}.`
         );
         return;
       }
     }
+    const trimmedRef = otherRefInput.trim();
     setLegs((prev) => [
       ...prev,
       {
@@ -384,17 +454,31 @@ export function PosCheckoutModal({
         amountCents: parsed,
         tenderedCents: parsed,
         changeCents: 0,
+        externalRef: method === "store_credit" && trimmedRef ? trimmedRef : null,
         currencyCode: primaryCurrency,
       },
     ]);
+    if (method === "store_credit" && trimmedRef) {
+      setOtherRefInput("");
+    }
   };
 
-  const handleRequestClose = (force = false) => {
+  const handleRequestClose = async (force = false) => {
     if (!force && hasSettledQrLegs) {
       setConfirmCloseSettled(true);
       return;
     }
-    cancelPendingIntent(activeIntent);
+    if (!force && activeIntent?.status === "pending") {
+      setQrBusy(true);
+      const cancelRes = await cancelPendingIntent(activeIntent);
+      setQrBusy(false);
+      if (cancelRes.settled) {
+        setConfirmCloseSettled(true);
+        return;
+      }
+    } else if (activeIntent?.status === "pending") {
+      void cancelPendingIntent(activeIntent);
+    }
     qrActionAbortRef.current?.abort();
     qrReqSeqRef.current += 1;
     setConfirmCloseSettled(false);
@@ -406,7 +490,7 @@ export function PosCheckoutModal({
   return (
     <ModalDialog
       open={open}
-      onClose={() => handleRequestClose(false)}
+      onClose={() => void handleRequestClose(false)}
       labelledBy="pos-checkout-modal-title"
       style={{ maxWidth: 820 }}
     >
@@ -424,7 +508,7 @@ export function PosCheckoutModal({
           type="button"
           className="btn btn-sm"
           aria-label="Close split tender checkout"
-          onClick={() => handleRequestClose(false)}
+          onClick={() => void handleRequestClose(false)}
         >
           <X size={15} aria-hidden="true" />
         </button>
@@ -447,7 +531,7 @@ export function PosCheckoutModal({
               id="confirm-close-settled-checkout-btn"
               type="button"
               className="btn btn-danger btn-sm"
-              onClick={() => handleRequestClose(true)}
+              onClick={() => void handleRequestClose(true)}
             >
               Close Anyway
             </button>
@@ -456,9 +540,9 @@ export function PosCheckoutModal({
       )}
 
       {paidSoFarCents > grandTotalCents && (
-        <div className="banner banner-amber" role="status">
+        <div className="banner banner-amber" role="alert">
           <span>
-            Basket total changed ({formatMoney(grandTotalCents)}) below applied tenders ({formatMoney(paidSoFarCents)}). Review or remove adjustable tender legs before finalizing.
+            Basket total ({formatCurrency(grandTotalCents, primaryCurrency)}) is below applied tenders ({formatCurrency(paidSoFarCents, primaryCurrency)}). Remove excess adjustable tender leg(s) before finalizing.
           </span>
         </div>
       )}
@@ -472,7 +556,7 @@ export function PosCheckoutModal({
           </div>
           {secondaryCurrency && (
             <div className="kpi-sub mono">
-              ≈ {formatCurrency(convertToSecondaryCurrency(grandTotalCents, fxRate, roundingStep), secondaryCurrency)}
+              ≈ {formatCurrency(convertToSecondaryCurrency(grandTotalCents, fxRate, roundingStep, isSecondaryZeroDecimal), secondaryCurrency)}
             </div>
           )}
         </div>
@@ -553,12 +637,20 @@ export function PosCheckoutModal({
                 value={qrRail}
                 disabled={qrBusy}
                 onChange={(e) => {
-                  cancelPendingIntent(activeIntent);
-                  qrActionAbortRef.current?.abort();
-                  qrReqSeqRef.current += 1;
-                  setQrRail(e.target.value as "khqr" | "promptpay" | "paynow");
-                  setActiveIntent(null);
-                  onActiveQrChange(null);
+                  const nextRail = e.target.value as "khqr" | "promptpay" | "paynow";
+                  void (async () => {
+                    if (activeIntent?.status === "pending") {
+                      setQrBusy(true);
+                      const cancelRes = await cancelPendingIntent(activeIntent);
+                      setQrBusy(false);
+                      if (cancelRes.settled) return;
+                    }
+                    qrActionAbortRef.current?.abort();
+                    qrReqSeqRef.current += 1;
+                    setQrRail(nextRail);
+                    setActiveIntent(null);
+                    onActiveQrChange(null);
+                  })();
                 }}
               >
                 <option value="khqr">KHQR (Cambodia Bakong · USD / KHR)</option>
@@ -575,12 +667,20 @@ export function PosCheckoutModal({
                   value={khqrCurrency}
                   disabled={qrBusy}
                   onChange={(e) => {
-                    cancelPendingIntent(activeIntent);
-                    qrActionAbortRef.current?.abort();
-                    qrReqSeqRef.current += 1;
-                    setKhqrCurrency(e.target.value as "USD" | "KHR");
-                    setActiveIntent(null);
-                    onActiveQrChange(null);
+                    const nextCurr = e.target.value as "USD" | "KHR";
+                    void (async () => {
+                      if (activeIntent?.status === "pending") {
+                        setQrBusy(true);
+                        const cancelRes = await cancelPendingIntent(activeIntent);
+                        setQrBusy(false);
+                        if (cancelRes.settled) return;
+                      }
+                      qrActionAbortRef.current?.abort();
+                      qrReqSeqRef.current += 1;
+                      setKhqrCurrency(nextCurr);
+                      setActiveIntent(null);
+                      onActiveQrChange(null);
+                    })();
                   }}
                 >
                   <option value="USD">USD (ISO 840)</option>
@@ -718,7 +818,7 @@ export function PosCheckoutModal({
                 <input
                   id="split-cash-secondary-input"
                   type="number"
-                  step={String(roundingStep)}
+                  step={isSecondaryZeroDecimal ? String(roundingStep) : "0.01"}
                   min="0"
                   className="input mono"
                   value={cashSecondaryInput}
@@ -767,17 +867,30 @@ export function PosCheckoutModal({
       {/* Tab 3: Card / Store Credit / Loyalty Points */}
       {tab === "other" && remainingCents > 0 && (
         <div className="panel" style={{ background: "var(--bg-canvas)", margin: 0 }}>
-          <div className="field" style={{ marginBottom: 12, maxWidth: 260 }}>
-            <label htmlFor="split-other-amount-input">Amount to Apply ({primaryCurrency})</label>
-            <input
-              id="split-other-amount-input"
-              type="number"
-              step="0.01"
-              min="0.01"
-              className="input mono"
-              value={otherAmountInput}
-              onChange={(e) => setOtherAmountInput(e.target.value)}
-            />
+          <div className="form-grid" style={{ marginBottom: 12 }}>
+            <div className="field">
+              <label htmlFor="split-other-amount-input">Amount to Apply ({primaryCurrency})</label>
+              <input
+                id="split-other-amount-input"
+                type="number"
+                step="0.01"
+                min="0.01"
+                className="input mono"
+                value={otherAmountInput}
+                onChange={(e) => setOtherAmountInput(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="split-other-ref-input">Voucher / Credit Ref (Required for Store Credit)</label>
+              <input
+                id="split-other-ref-input"
+                type="text"
+                className="input mono"
+                placeholder="e.g. VOUCH-2026-001"
+                value={otherRefInput}
+                onChange={(e) => setOtherRefInput(e.target.value)}
+              />
+            </div>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
@@ -865,16 +978,25 @@ export function PosCheckoutModal({
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-          {remainingCents === 0
-            ? "Full balance covered — ready to commit immutable receipt."
-            : `Apply ${formatCurrency(remainingCents, primaryCurrency)} more to finalize receipt.`}
+          {paidSoFarCents > grandTotalCents
+            ? `Applied tenders exceed receipt total by ${formatCurrency(paidSoFarCents - grandTotalCents, primaryCurrency)} — remove excess leg(s) first.`
+            : remainingCents === 0
+              ? "Full balance covered — ready to commit immutable receipt."
+              : `Apply ${formatCurrency(remainingCents, primaryCurrency)} more to finalize receipt.`}
         </span>
         <button
           id="finalize-split-sale-btn"
           type="button"
           className="btn btn-primary"
-          disabled={remainingCents > 0 || legs.length === 0 || submittingSale}
-          onClick={() => void onFinalizeSale(legs)}
+          disabled={remainingCents > 0 || paidSoFarCents > grandTotalCents || legs.length === 0 || submittingSale}
+          onClick={() => {
+            setError(null);
+            void onFinalizeSale(legs).then((res) => {
+              if (res && !res.ok && res.error && isOpenRef.current) {
+                setError(res.error);
+              }
+            });
+          }}
         >
           <CheckCircle2 size={14} aria-hidden="true" />{" "}
           {submittingSale ? "Finalizing..." : `Finalize Receipt (${formatCurrency(grandTotalCents, primaryCurrency)})`}

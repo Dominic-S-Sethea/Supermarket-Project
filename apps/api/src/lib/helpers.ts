@@ -4,14 +4,15 @@ import { validateBarcode } from "@supermarket/shared";
  * RFC-4180 compliant CSV parser supporting quoted fields, embedded commas, and escaped double quotes ("").
  */
 export function parseCsvRows(csvText: string): string[][] {
+  const cleanText = csvText.charCodeAt(0) === 0xfeff ? csvText.slice(1) : csvText;
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
 
-  for (let i = 0; i < csvText.length; i++) {
-    const ch = csvText[i];
-    const next = csvText[i + 1];
+  for (let i = 0; i < cleanText.length; i++) {
+    const ch = cleanText[i];
+    const next = cleanText[i + 1];
 
     if (inQuotes) {
       if (ch === '"' && next === '"') {
@@ -117,6 +118,35 @@ export function buildCsvDocument(headers: string[], rows: unknown[][]): string {
  */
 export function escapeLikePattern(input: string): string {
   return input.replace(/[\\%_]/g, "\\$&");
+}
+
+/**
+ * Compute YYYY-MM-DD local date and integer 0..23 hour in an explicit IANA timezone.
+ */
+export function getDateAndHourInTimezone(
+  date: Date,
+  timeZone: string
+): { dateStr: string; hour: number } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+    const year = parts.find((p) => p.type === "year")?.value;
+    const month = parts.find((p) => p.type === "month")?.value;
+    const day = parts.find((p) => p.type === "day")?.value;
+    const rawHour = Number(parts.find((p) => p.type === "hour")?.value);
+    if (year && month && day && Number.isFinite(rawHour)) {
+      return { dateStr: `${year}-${month}-${day}`, hour: rawHour === 24 ? 0 : rawHour };
+    }
+  } catch {
+    // fallback to UTC below
+  }
+  return { dateStr: date.toISOString().slice(0, 10), hour: date.getUTCHours() };
 }
 
 /**

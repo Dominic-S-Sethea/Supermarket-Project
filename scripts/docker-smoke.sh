@@ -39,6 +39,7 @@ docker network connect --alias postgres "$NET_NAME" "$PG_CONTAINER"
 echo "[docker-smoke] Starting Python Analytics HTTP worker (${ANALYTICS_CTR})..."
 docker run -d --name "$ANALYTICS_CTR" \
   --network "$NET_NAME" --network-alias analytics \
+  --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges:true \
   -e DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@postgres:5432/${PG_DB}" \
   -e ANALYTICS_WORKER_TOKEN="$SMOKE_WORKER_TOKEN" \
@@ -47,6 +48,7 @@ docker run -d --name "$ANALYTICS_CTR" \
 echo "[docker-smoke] Starting production API container (${API_CTR})..."
 docker run -d --name "$API_CTR" \
   --network "$NET_NAME" --network-alias api \
+  --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges:true \
   -e NODE_ENV=production \
   -e HOST=0.0.0.0 \
@@ -54,6 +56,7 @@ docker run -d --name "$API_CTR" \
   -e DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@postgres:5432/${PG_DB}" \
   -e AUTH_SECRET="$SMOKE_SECRET" \
   -e CORS_ORIGINS="http://127.0.0.1:${HOST_PORT},http://localhost:${HOST_PORT}" \
+  -e ENABLE_OPENAPI_DOCS=true \
   -e ANALYTICS_WORKER_URL="http://analytics:8090" \
   -e ANALYTICS_WORKER_TOKEN="$SMOKE_WORKER_TOKEN" \
   supermarket-os-api:verify >/dev/null
@@ -61,6 +64,7 @@ docker run -d --name "$API_CTR" \
 echo "[docker-smoke] Starting unprivileged Nginx Web container (${WEB_CTR} -> 127.0.0.1:${HOST_PORT})..."
 docker run -d --name "$WEB_CTR" \
   --network "$NET_NAME" \
+  --read-only --tmpfs /tmp --tmpfs /var/cache/nginx --tmpfs /var/run \
   --cap-drop ALL --security-opt no-new-privileges:true \
   -p "127.0.0.1:${HOST_PORT}:8080" \
   supermarket-os-web:verify >/dev/null

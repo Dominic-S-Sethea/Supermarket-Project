@@ -9,6 +9,7 @@ import {
   formatMeasure,
   formatMoney,
   generateUuidV7,
+  isZeroDecimalCurrency,
 } from "@supermarket/shared/money";
 import { evaluateCart, type CartInputLine, type PromotionRule } from "@supermarket/shared/pricing";
 import { CheckCircle2, RefreshCw } from "lucide-react";
@@ -191,6 +192,7 @@ export function PosTerminalView({
   const scanRef = useRef<HTMLInputElement>(null);
   const flushLockRef = useRef(false);
   const saleLockRef = useRef(false);
+  const customerLookupSeqRef = useRef(0);
   const undoTimerRef = useRef<number | null>(null);
   const completeQuickSaleRef = useRef<(method: "cash" | "card") => Promise<void>>(async () => {});
   const hasEvaluatedLinesRef = useRef(false);
@@ -567,7 +569,8 @@ export function PosTerminalView({
   const couponEligibleNow = Boolean(
     appliedCoupon &&
       rawBasketSubtotalCents >= appliedCoupon.minBasketCents &&
-      (!appliedCoupon.customerId || appliedCoupon.customerId === attachedCustomer?.id)
+      (!appliedCoupon.customerId || appliedCoupon.customerId === attachedCustomer?.id) &&
+      (!appliedCoupon.rfmSegment || attachedCustomer?.rfmSegment === appliedCoupon.rfmSegment)
   );
 
   const evaluated = useMemo(
@@ -970,16 +973,36 @@ export function PosTerminalView({
   };
   flushOfflineQueueRef.current = flushOfflineQueue;
 
-  const handleRetryDeadLetter = async (entry: DeadLetterPosSale, stripCoupon = false) => {
+  const handleRetryDeadLetter = async (
+    entry: DeadLetterPosSale,
+    stripCoupon = false,
+    rebindShift = false
+  ) => {
     if (syncingQueue) return;
     setSyncingQueue(true);
     setSyncError(null);
     try {
-      const retrySale: QueuedPosSale = stripCoupon
-        ? rebuildSaleWithoutCoupon(entry.sale, productsMap, taxMap, promos)
+      let retrySale: QueuedPosSale = stripCoupon
+        ? rebuildSaleWithoutCoupon(
+            entry.sale,
+            productsMap,
+            taxMap,
+            promos,
+            storeSettings?.storeTimezone
+          )
         : entry.sale;
+      if (rebindShift) {
+        retrySale = {
+          ...retrySale,
+          shiftId: activeShift?.id ?? null,
+          supervisorOverrideId: null,
+          supervisorOverrideBy: null,
+        };
+      }
       await apiPost("/api/pos/sales", retrySale);
-      const nextDlq = removeDeadLetterSale(entry.sale.id);
+      const nextDlq = await withOfflineQueueLock(async () =>
+        removeDeadLetterSale(entry.sale.id)
+      );
       setDeadLetterQueue(nextDlq);
       setSyncMessage(`Recovered quarantined receipt ${entry.sale.receiptNo} to PostgreSQL.`);
     } catch (err) {
@@ -991,12 +1014,14 @@ export function PosTerminalView({
   };
 
   const handleDismissDeadLetter = (saleId: string) => {
-    const nextDlq = removeDeadLetterSale(saleId);
-    setDeadLetterQueue(nextDlq);
+    void withOfflineQueueLock(async () => removeDeadLetterSale(saleId)).then((nextDlq) => {
+      setDeadLetterQueue(nextDlq);
+    });
   };
 
   const primaryCurrency = storeSettings?.primaryCurrency ?? "USD";
   const secondaryCurrency = storeSettings?.secondaryCurrency ?? "KHR";
+  const isSecondaryZeroDecimal = isZeroDecimalCurrency(secondaryCurrency);
   const secondaryFxRate = storeSettings?.secondaryFxRate ?? 4100;
   const secondaryRoundingStep = storeSettings?.secondaryRoundingStep ?? 100;
 
@@ -1016,7 +1041,8 @@ export function PosTerminalView({
             convertToSecondaryCurrency(
               evaluated.grandTotalCents,
               secondaryFxRate,
-              secondaryRoundingStep
+              secondaryRoundingStep,
+              isSecondaryZeroDecimal
             ),
             secondaryCurrency
           )}`
@@ -1054,15 +1080,15 @@ export function PosTerminalView({
         const stockLabel = isWeighted
           ? `-${formatMeasure(l.baseUnitsSold, l.unitMode)} stock`
           : `-${l.baseUnitsSold} base units`;
-        return `${prefix} ${l.name.slice(0, 22).padEnd(22)} ${formatMoney(l.lineTotalCents).padStart(8)}\n   [${l.packLabel} -> ${stockLabel}]`;
+        return `${prefix} ${l.name.slice(0, 22).padEnd(22)} ${formatCurrency(l.lineTotalCents, primaryCurrency).padStart(8)}\n   [${l.packLabel} -> ${stockLabel}]`;
       }),
       "----------------------------------------",
-      `Subtotal:           ${formatMoney(evaluated.subtotalBeforeDiscountCents).padStart(20)}`,
-      `Promo & Coupon:    -${formatMoney(evaluated.totalDiscountCents).padStart(19)}`,
+      `Subtotal:           ${formatCurrency(evaluated.subtotalBeforeDiscountCents, primaryCurrency).padStart(20)}`,
+      `Promo & Coupon:    -${formatCurrency(evaluated.totalDiscountCents, primaryCurrency).padStart(19)}`,
       couponEligibleNow && appliedCoupon
         ? `Coupon Applied:     ${appliedCoupon.code.padStart(20)}`
         : "",
-      `${taxLabel}${formatMoney(evaluated.totalTaxCents).padStart(20)}`,
+      `${taxLabel}${formatCurrency(evaluated.totalTaxCents, primaryCurrency).padStart(20)}`,
       `TOTAL PAID:         ${formatCurrency(evaluated.grandTotalCents, primaryCurrency).padStart(20)}`,
       secondaryTotalLine,
       "Tenders:",
@@ -1079,10 +1105,16 @@ export function PosTerminalView({
   const handleLookupCustomer = async () => {
     const q = customerLookupInput.trim();
     if (!q || simulatedOffline) return;
+    if (!canVoidOrRefund && q.length < 3) {
+      setCouponFeedback("Enter at least 3 characters (phone or name) to search loyalty members.");
+      return;
+    }
+    const seq = ++customerLookupSeqRef.current;
     try {
       const res = await apiGet<{ customers: PosCustomer[] }>(
         `/api/loyalty/customers?search=${encodeURIComponent(q)}`
       );
+      if (customerLookupSeqRef.current !== seq) return;
       setCustomerResults(res.customers.slice(0, 5));
       if (res.customers.length === 1) {
         setAttachedCustomer(res.customers[0]);
@@ -1092,6 +1124,7 @@ export function PosTerminalView({
         setCouponFeedback(`No loyalty member matching "${q}".`);
       }
     } catch (err) {
+      if (customerLookupSeqRef.current !== seq) return;
       setCouponFeedback(err instanceof Error ? err.message : "Failed looking up customer");
     }
   };
@@ -1130,12 +1163,15 @@ export function PosTerminalView({
   const completeSaleWithPayments = async (
     payments: QueuedPosPayment[],
     method: "cash" | "card" | "modal" = "modal"
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     if (daypartPreview !== "live") {
-      setSyncError("Daypart preview is active — switch back to Live Clock before checking out.");
-      return;
+      const errMsg = "Daypart preview is active — switch back to Live Clock before checking out.";
+      setSyncError(errMsg);
+      return { ok: false, error: errMsg };
     }
-    if (evaluated.lines.length === 0 || payments.length === 0 || saleLockRef.current) return;
+    if (evaluated.lines.length === 0 || payments.length === 0 || saleLockRef.current) {
+      return { ok: false };
+    }
     saleLockRef.current = true;
     setSubmittingSale(true);
     setSubmittingMethod(method);
@@ -1168,6 +1204,7 @@ export function PosTerminalView({
           qtyPacks: l.qtyPacks,
           weightGrams: l.weightGrams ?? null,
           tareGrams: l.tareGrams ?? null,
+          embeddedPriceCents: l.embeddedPriceCents ?? null,
           unitPriceCents: l.unitPriceCents,
           unitCostCents: l.unitCostCents,
           discountCents: l.discountCents,
@@ -1179,12 +1216,14 @@ export function PosTerminalView({
       };
 
       if (simulatedOffline) {
-        const persistRes = enqueueOfflineSaleResult(payload);
+        const persistRes = await withOfflineQueueLock(async () =>
+          enqueueOfflineSaleResult(payload)
+        );
         if (!persistRes.saved) {
-          setSyncError(
-            "Browser storage quota exceeded — receipt could NOT be saved offline. Free storage or keep this basket open."
-          );
-          return;
+          const errMsg =
+            "Browser storage quota exceeded — receipt could NOT be saved offline. Free storage or keep this basket open.";
+          setSyncError(errMsg);
+          return { ok: false, error: errMsg };
         }
         setOfflineQueue(persistRes.queue);
         setReceiptPreview(
@@ -1207,14 +1246,15 @@ export function PosTerminalView({
           const kind = classifySaleSyncError(err);
           if (kind === "permanent") {
             setSyncError(msg);
-            return;
+            return { ok: false, error: msg };
           }
-          const persistRes = enqueueOfflineSaleResult(payload);
+          const persistRes = await withOfflineQueueLock(async () =>
+            enqueueOfflineSaleResult(payload)
+          );
           if (!persistRes.saved) {
-            setSyncError(
-              `Network sync failed (${msg}) and browser storage quota is full — receipt could NOT be saved offline. Keep this basket open and retry.`
-            );
-            return;
+            const errMsg = `Network sync failed (${msg}) and browser storage quota is full — receipt could NOT be saved offline. Keep this basket open and retry.`;
+            setSyncError(errMsg);
+            return { ok: false, error: errMsg };
           }
           setOfflineQueue(persistRes.queue);
           setReceiptPreview(
@@ -1240,6 +1280,7 @@ export function PosTerminalView({
       setShowCheckoutModal(false);
       setLastCompletedReceiptNo(receiptNo);
       scanRef.current?.focus();
+      return { ok: true };
     } finally {
       saleLockRef.current = false;
       setSubmittingSale(false);
@@ -1336,8 +1377,11 @@ export function PosTerminalView({
     setRemovedUndoLine(null);
   };
 
-  const handleParkCurrentBasket = async (customerLabel: string, note: string) => {
-    if (cart.length === 0 || busyParkedId) return;
+  const handleParkCurrentBasket = async (
+    customerLabel: string,
+    note: string
+  ): Promise<boolean> => {
+    if (cart.length === 0 || busyParkedId) return false;
     setBusyParkedId("park");
     setParkedError(null);
     const persistLocal = () => {
@@ -1380,7 +1424,13 @@ export function PosTerminalView({
             subtotalCents: evaluated.grandTotalCents,
           });
           holdCode = res.basket.holdCode;
-        } catch {
+        } catch (err) {
+          if (
+            err instanceof ApiError &&
+            (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 422)
+          ) {
+            throw err;
+          }
           holdCode = persistLocal();
         }
       }
@@ -1395,8 +1445,10 @@ export function PosTerminalView({
       await loadParkedBaskets();
       setShowParkedModal(false);
       scanRef.current?.focus();
+      return true;
     } catch (err) {
       setParkedError(err instanceof Error ? err.message : "Failed parking active basket.");
+      return false;
     } finally {
       setBusyParkedId(null);
     }
@@ -1410,14 +1462,16 @@ export function PosTerminalView({
       let recalledLinesRaw = basket.linesJson;
       let targetCustomerId = basket.customerId;
       let targetCouponCode = basket.couponCode;
+      let restoredCustomer: PosCustomer | null = null;
       if (basket.source === "server") {
-        const res = await apiPost<{ basket: ParkedBasketDto }>(
-          `/api/pos/parked-baskets/${basket.id}/recall`,
-          {}
-        );
+        const res = await apiPost<{
+          basket: ParkedBasketDto;
+          customer?: PosCustomer | null;
+        }>(`/api/pos/parked-baskets/${basket.id}/recall`, {});
         recalledLinesRaw = res.basket.linesJson;
         targetCustomerId = res.basket.customerId;
         targetCouponCode = res.basket.couponCode;
+        restoredCustomer = res.customer ?? null;
       } else {
         const remaining = loadLocalParkedBaskets().filter((b) => b.id !== basket.id);
         saveLocalParkedBaskets(remaining);
@@ -1456,8 +1510,7 @@ export function PosTerminalView({
         setScanError(null);
       }
 
-      let restoredCustomer: PosCustomer | null = null;
-      if (targetCustomerId && !simulatedOfflineRef.current) {
+      if (!restoredCustomer && targetCustomerId && !simulatedOfflineRef.current && canVoidOrRefund) {
         try {
           const custRes = await apiGet<{ customers: PosCustomer[] }>(
             "/api/loyalty/customers?limit=200"
@@ -1706,27 +1759,21 @@ export function PosTerminalView({
   const handleCloseShift = async () => {
     if (closingShift) return;
     setShiftError(null);
+    if (!activeShift) {
+      setShiftError("Open a shift on REG-01 before submitting a blind Z-Report closeout.");
+      return;
+    }
     const parsedCash = Number(blindCashInput);
     if (!Number.isFinite(parsedCash) || parsedCash < 0) {
       setShiftError("Enter a valid non-negative cash count amount.");
       return;
     }
-    let openingFloatCents = activeShift?.openingFloatCents;
-    if (openingFloatCents === undefined) {
-      const parsedFallback = Number(fallbackFloatInput);
-      if (!Number.isFinite(parsedFallback) || parsedFallback < 0) {
-        setShiftError("Enter a valid non-negative opening float amount.");
-        return;
-      }
-      openingFloatCents = Math.round(parsedFallback * 100);
-    }
 
     setClosingShift(true);
     try {
       const res = await apiPost<ZReportSummary>("/api/pos/shifts/close", {
-        registerCode: "REG-01",
-        openingFloatCents,
-        cashDropsCents: 0,
+        registerCode: activeShift.registerCode,
+        openingFloatCents: activeShift.openingFloatCents,
         blindCountedCashCents: Math.round(parsedCash * 100),
       });
       setZReportResult(res);
@@ -2091,7 +2138,9 @@ export function PosTerminalView({
         entries={deadLetterQueue}
         syncingQueue={syncingQueue}
         canVoidOrRefund={canVoidOrRefund}
-        onRetry={(entry, stripCoupon) => void handleRetryDeadLetter(entry, stripCoupon)}
+        onRetry={(entry, stripCoupon, rebindShift) =>
+          void handleRetryDeadLetter(entry, stripCoupon, rebindShift)
+        }
         onDismiss={handleDismissDeadLetter}
         onClose={() => setShowDeadLetterModal(false)}
       />

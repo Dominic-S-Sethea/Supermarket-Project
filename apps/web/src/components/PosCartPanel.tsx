@@ -4,7 +4,7 @@ import {
   formatBp,
   formatCurrency,
   formatMeasure,
-  formatMoney,
+  isZeroDecimalCurrency,
 } from "@supermarket/shared/money";
 import type { CartInputLine, EvaluatedCart } from "@supermarket/shared/pricing";
 import {
@@ -228,7 +228,7 @@ export const PosCartPanel = memo(function PosCartPanel({
                   <div style={{ fontWeight: 600, fontSize: 13 }}>{line.name}</div>
                   <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }} className="mono">
                     {isWeighted
-                      ? `${line.packLabel} · ${formatMoney(line.unitPriceCents)}/${
+                      ? `${line.packLabel} · ${formatCurrency(line.unitPriceCents, primaryCurrency)}/${
                           line.unitMode === "volume_ml" ? "L" : "kg"
                         } · -${formatMeasure(line.baseUnitsSold, line.unitMode)} stock`
                       : `${line.packLabel} (${line.packQty}× base) · -${line.baseUnitsSold} stock`}
@@ -247,7 +247,7 @@ export const PosCartPanel = memo(function PosCartPanel({
                       {line.appliedPromotions.map((pName, idx) => (
                         <span key={`${pName}-${idx}`} className="tag tag-green" style={{ fontSize: 11.5 }}>
                           {pName}
-                          {idx === 0 ? ` (-${formatMoney(line.discountCents)})` : ""}
+                          {idx === 0 ? ` (-${formatCurrency(line.discountCents, primaryCurrency)})` : ""}
                         </span>
                       ))}
                     </div>
@@ -255,7 +255,7 @@ export const PosCartPanel = memo(function PosCartPanel({
                 </div>
                 <div style={{ textAlign: "right" }}>
                   <div className="mono" style={{ fontWeight: 600 }}>
-                    {formatMoney(line.lineTotalCents)}
+                    {formatCurrency(line.lineTotalCents, primaryCurrency)}
                   </div>
                   {isWeighted ? (
                     <button
@@ -312,7 +312,7 @@ export const PosCartPanel = memo(function PosCartPanel({
                   {u.name}
                 </div>
                 <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  {u.lift.toFixed(1)}× lift · {formatMoney(u.priceCents)}{" "}
+                  {u.lift.toFixed(1)}× lift · {formatCurrency(u.priceCents, primaryCurrency)}{" "}
                   {u.isMorningPair && <span className="tag tag-amber">Morning Pair</span>}
                 </div>
               </div>
@@ -351,23 +351,23 @@ export const PosCartPanel = memo(function PosCartPanel({
       <div className="totals-box">
         <div className="total-row">
           <span>Subtotal</span>
-          <span className="mono">{formatMoney(evaluated.subtotalBeforeDiscountCents)}</span>
+          <span className="mono">{formatCurrency(evaluated.subtotalBeforeDiscountCents, primaryCurrency)}</span>
         </div>
         <div className="total-row" style={{ color: "var(--accent-primary-ink)", fontWeight: 600 }}>
           <span>Auto Promotions &amp; Coupons</span>
-          <span className="mono">-{formatMoney(evaluated.totalDiscountCents)}</span>
+          <span className="mono">-{formatCurrency(evaluated.totalDiscountCents, primaryCurrency)}</span>
         </div>
         {evaluated.couponDiscountCents > 0 && (
           <div className="total-row" style={{ fontSize: 11.5, color: "var(--accent-primary-ink)" }}>
             <span>↳ Loyalty Coupon ({appliedCoupon?.code})</span>
-            <span className="mono">-{formatMoney(evaluated.couponDiscountCents)}</span>
+            <span className="mono">-{formatCurrency(evaluated.couponDiscountCents, primaryCurrency)}</span>
           </div>
         )}
         <div className="total-row">
           <span>VAT / Excise Tax</span>
-          <span className="mono">{formatMoney(evaluated.totalTaxCents)}</span>
+          <span className="mono">{formatCurrency(evaluated.totalTaxCents, primaryCurrency)}</span>
         </div>
-        {canVoidOrRefund && (
+        {canVoidOrRefund && evaluated.totalCostCents > 0 && (
           <div className="total-row" style={{ fontSize: 11.5 }}>
             <span>Live Basket Margin (Cost Snapshot)</span>
             <span className="mono">{formatBp(evaluated.estimatedMarginBp)}</span>
@@ -392,7 +392,8 @@ export const PosCartPanel = memo(function PosCartPanel({
                 convertToSecondaryCurrency(
                   evaluated.grandTotalCents,
                   secondaryFxRate,
-                  secondaryRoundingStep
+                  secondaryRoundingStep,
+                  isZeroDecimalCurrency(secondaryCurrency)
                 ),
                 secondaryCurrency
               )}

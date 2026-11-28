@@ -71,8 +71,14 @@ export const PosHeaderBar = memo(function PosHeaderBar({
 
   useEffect(() => {
     if (!toolsOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: Event) => {
       if (toolsWrapRef.current && !toolsWrapRef.current.contains(e.target as Node)) {
+        setToolsOpen(false);
+      }
+    };
+    const handleFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget as Node | null;
+      if (toolsWrapRef.current && next && !toolsWrapRef.current.contains(next)) {
         setToolsOpen(false);
       }
     };
@@ -81,11 +87,14 @@ export const PosHeaderBar = memo(function PosHeaderBar({
         setToolsOpen(false);
       }
     };
-    document.addEventListener("mousedown", handlePointerDown);
+    const wrapEl = toolsWrapRef.current;
+    document.addEventListener("pointerdown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
+    wrapEl?.addEventListener("focusout", handleFocusOut);
     return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
+      wrapEl?.removeEventListener("focusout", handleFocusOut);
     };
   }, [toolsOpen]);
 
@@ -150,6 +159,7 @@ export const PosHeaderBar = memo(function PosHeaderBar({
           id="toggle-offline-sim-btn"
           type="button"
           className={`btn ${simulatedOffline ? "btn-amber" : ""}`}
+          aria-pressed={simulatedOffline}
           onClick={onToggleOfflineSim}
         >
           {simulatedOffline ? <CloudOff size={14} aria-hidden="true" /> : <Wifi size={14} aria-hidden="true" />}

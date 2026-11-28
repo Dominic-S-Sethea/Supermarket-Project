@@ -155,6 +155,7 @@ export type SupervisorOverrideAction =
   | "price_override"
   | "manual_discount"
   | "no_sale_drawer"
+  | "cash_drop"
   | "recall_override";
 
 export interface StoreSettingsDto {

@@ -30,6 +30,8 @@ export interface PromotionRule {
   discountBp?: number; // bogo Y discount (10000=free, 5000=50% off), clearance %, or tier %
   minBasketCents?: number; // basket_threshold
   flatDiscountCents?: number; // basket_threshold flat discount
+  /** Optional server-computed per-product minimum net unit price floor (cents per base unit, or per 1,000g/ml for measured items) so POS terminals enforce margin-guard clamping without receiving wholesale avgCostCents. */
+  minNetUnitCentsByProduct?: Record<string, number>;
 }
 
 export interface CartInputLine {
@@ -96,6 +98,45 @@ function lineMatchesPromo(line: CartInputLine, promo: PromotionRule): boolean {
   return false;
 }
 
+function resolveFloorMinNetCents(
+  lineCostCents: number,
+  minMarginGuardBp: number | null,
+  explicitMinNetCents?: number | null
+): number | null {
+  if (minMarginGuardBp !== null && lineCostCents > 0) {
+    const denom = Math.max(1, 10000 - minMarginGuardBp);
+    return Math.ceil((lineCostCents * 10000) / denom);
+  }
+  if (typeof explicitMinNetCents === "number" && Number.isFinite(explicitMinNetCents) && explicitMinNetCents > 0) {
+    return Math.ceil(explicitMinNetCents);
+  }
+  return null;
+}
+
+function getLinePromoMinNetCents(
+  line: {
+    productId: string;
+    unitMode?: UnitMode;
+    weightGrams?: number | null;
+    baseUnitsSold: number;
+  },
+  promo: PromotionRule
+): number | null {
+  const unitFloor = promo.minNetUnitCentsByProduct?.[line.productId];
+  if (typeof unitFloor !== "number" || !Number.isFinite(unitFloor) || unitFloor <= 0) {
+    return null;
+  }
+  const isMeasured = line.unitMode === "weight_g" || line.unitMode === "volume_ml";
+  if (isMeasured) {
+    const grams =
+      typeof line.weightGrams === "number" && Number.isFinite(line.weightGrams) && line.weightGrams > 0
+        ? Math.round(line.weightGrams)
+        : line.baseUnitsSold;
+    return Math.ceil((grams * unitFloor) / 1000);
+  }
+  return Math.ceil(unitFloor * line.baseUnitsSold);
+}
+
 /**
  * Clamp a proposed additional discount on a line so the discounted line never drops
  * below its tax-exclusive floor-price margin guard (when configured on the promotion).
@@ -107,16 +148,16 @@ function clampDiscountByMarginGuard(
   lineCostCents: number,
   minMarginGuardBp: number | null,
   taxRateBp: number,
-  taxInclusive: boolean
+  taxInclusive: boolean,
+  explicitMinNetCents?: number | null
 ): number {
   if (proposedExtraDiscountCents <= 0) return 0;
   const maxAllowedTotalDiscount = Math.max(0, grossBeforeDiscountCents - currentDiscountCents);
   let extra = Math.min(proposedExtraDiscountCents, maxAllowedTotalDiscount);
 
-  if (minMarginGuardBp !== null && lineCostCents > 0) {
-    // Require: netPrice >= cost / (1 - minMarginBp/10000), converted to gross shelf price if taxInclusive
-    const denom = Math.max(1, 10000 - minMarginGuardBp);
-    const minNetCents = Math.ceil((lineCostCents * 10000) / denom);
+  const minNetCents = resolveFloorMinNetCents(lineCostCents, minMarginGuardBp, explicitMinNetCents);
+  if (minNetCents !== null) {
+    // Require: netPrice >= minNetCents, converted to gross shelf price if taxInclusive
     const floorPriceCents =
       taxInclusive && taxRateBp > 0
         ? Math.ceil((minNetCents * (10000 + taxRateBp)) / 10000)
@@ -317,7 +358,8 @@ export function evaluateCart(
           line.lineCostCents,
           promo.minMarginGuardBp,
           line.taxRateBp,
-          line.taxInclusive
+          line.taxInclusive,
+          getLinePromoMinNetCents(line, promo)
         );
         if (applied > 0) {
           line.discountCents += applied;
@@ -336,8 +378,13 @@ export function evaluateCart(
       promo.discountBp > 0
     ) {
       const effectiveBp = Math.min(10000, Math.round(promo.discountBp));
-      for (const line of eligible) {
-        if (line.baseUnitsSold >= promo.requiredQty) {
+      // Exclude measured weight_g/volume_ml lines so unit-count tier thresholds never fire on grams/mL
+      const unitEligible = eligible.filter(
+        (line) => line.unitMode !== "weight_g" && line.unitMode !== "volume_ml"
+      );
+      const totalEligibleUnits = unitEligible.reduce((sum, l) => sum + l.baseUnitsSold, 0);
+      if (totalEligibleUnits >= promo.requiredQty) {
+        for (const line of unitEligible) {
           const remaining = line.grossBeforeDiscountCents - line.discountCents;
           const proposed = Math.round((remaining * effectiveBp) / 10000);
           const applied = clampDiscountByMarginGuard(
@@ -347,7 +394,8 @@ export function evaluateCart(
             line.lineCostCents,
             promo.minMarginGuardBp,
             line.taxRateBp,
-            line.taxInclusive
+            line.taxInclusive,
+            getLinePromoMinNetCents(line, promo)
           );
           if (applied > 0) {
             line.discountCents += applied;
@@ -425,7 +473,8 @@ export function evaluateCart(
               line.lineCostCents,
               promo.minMarginGuardBp,
               line.taxRateBp,
-              line.taxInclusive
+              line.taxInclusive,
+              getLinePromoMinNetCents(line, promo)
             );
             if (applied > 0) {
               line.discountCents += applied;
@@ -495,7 +544,8 @@ export function evaluateCart(
             line.lineCostCents,
             promo.minMarginGuardBp,
             line.taxRateBp,
-            line.taxInclusive
+            line.taxInclusive,
+            getLinePromoMinNetCents(line, promo)
           );
           if (applied > 0) {
             line.discountCents += applied;
@@ -535,7 +585,8 @@ export function evaluateCart(
             line.lineCostCents,
             promo.minMarginGuardBp,
             line.taxRateBp,
-            line.taxInclusive
+            line.taxInclusive,
+            getLinePromoMinNetCents(line, promo)
           );
           if (applied > 0) {
             line.discountCents += applied;

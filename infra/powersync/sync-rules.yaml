@@ -1,6 +1,7 @@
 # PowerSync Sync Rules for SupermarketOS Offline-First POS Terminals
-# Streams read-optimized store catalog, barcodes, promos, tax rates, and stock state
+# Streams read-optimized store catalog, barcodes, promos, tax rates, store settings, and stock state
 # directly to each POS terminal's embedded SQLite database.
+# Wholesale costs (avg_cost_cents, unit_cost_cents, min_margin_bp) and staff users are strictly excluded.
 
 bucket_definitions:
   global_catalog:
@@ -8,12 +9,12 @@ bucket_definitions:
       - SELECT id, code, name FROM departments
       - SELECT id, department_id, name FROM categories
       - SELECT id, name, rate_bp, is_inclusive FROM tax_rates
-      - SELECT id, sku, name, brand, category_id, tax_rate_id, base_unit_label, avg_cost_cents, min_margin_bp, requires_age_check, track_expiry, expiry_alert_days, active FROM products WHERE active = true
+      - SELECT id, sku, name, brand, category_id, tax_rate_id, base_unit_label, unit_mode, plu_code, default_tare_grams, net_content_amount, net_content_unit, allergens_json, recalled, recall_reason, requires_age_check, track_expiry, expiry_alert_days, active FROM products WHERE active = true
       - SELECT id, product_id, barcode, pack_qty, pack_label, sell_price_cents, is_primary, is_orderable_case FROM product_barcodes
-      - SELECT id, name, promo_type, rules_json, priority, combinable, starts_at, ends_at, min_margin_guard_bp, active FROM promotions WHERE active = true
-      - SELECT id, username, full_name, role, active FROM users WHERE active = true
+      - SELECT id, name, promo_type, rules_json, priority, combinable, starts_at, ends_at, daypart_start_hour, daypart_end_hour, min_margin_guard_bp, active FROM promotions WHERE active = true
+      - SELECT id, code, store_name, legal_name, address, tax_id, primary_currency, secondary_currency, secondary_fx_rate, secondary_rounding_step, rail_fx_rates_json, store_timezone, receipt_header, receipt_footer, default_qr_rail, payment_provider, fiscal_provider, updated_at FROM store_settings
 
   store_stock:
     data:
       - SELECT id, product_id, quantity FROM stock_baselines
-      - SELECT id, product_id, batch_id, qty_delta, unit_cost_cents, reason, ref_id, created_at FROM stock_movements WHERE folded = false
+      - SELECT id, product_id, batch_id, qty_delta, reason, ref_id, created_at FROM stock_movements WHERE folded = false

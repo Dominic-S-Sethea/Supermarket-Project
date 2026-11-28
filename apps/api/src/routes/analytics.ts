@@ -28,10 +28,11 @@ import {
   storeFootfall,
 } from "../db/index.js";
 import { env } from "../config/env.js";
-import { buildCsvDocument } from "../lib/helpers.js";
+import { buildCsvDocument, getDateAndHourInTimezone } from "../lib/helpers.js";
 import { evaluateShiftExperiment } from "../lib/shiftDid.js";
 import { requireAuth, requireRole } from "../plugins/auth.js";
 import { createRateLimiter } from "../plugins/security.js";
+import { getOrCreateStoreSettings } from "../services/payments.js";
 
 const execFileAsync = promisify(execFile);
 let localRecomputeInFlight = false;
@@ -57,6 +58,9 @@ export async function analyticsRoutes(app: FastifyInstance) {
       ? Math.min(90, Math.max(7, Math.trunc(rawDays)))
       : 30;
 
+    const settings = await getOrCreateStoreSettings();
+    const storeTz = settings.storeTimezone || env.storeTimezone;
+
     const [kpiRes, dailyRes, hourlyRes, payRes, shrinkRes, skuCountRes] =
       await Promise.all([
         db.execute(sql`
@@ -74,7 +78,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
         `),
         db.execute(sql`
           SELECT
-            to_char(date_trunc('day', sold_at), 'YYYY-MM-DD') AS day,
+            to_char(date_trunc('day', sold_at AT TIME ZONE ${storeTz}), 'YYYY-MM-DD') AS day,
             COUNT(*) FILTER (WHERE kind = 'sale')::int AS receipts,
             COALESCE(SUM(CASE WHEN kind = 'sale' THEN total_cents ELSE -total_cents END), 0)::bigint AS sales_cents,
             COALESCE(SUM(CASE WHEN kind = 'sale' THEN (total_cents - tax_cents - total_cost_cents) ELSE -(total_cents - tax_cents - total_cost_cents) END), 0)::bigint AS profit_cents
@@ -85,7 +89,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
         `),
         db.execute(sql`
           SELECT
-            EXTRACT(HOUR FROM sold_at)::int AS hour,
+            EXTRACT(HOUR FROM (sold_at AT TIME ZONE ${storeTz}))::int AS hour,
             COUNT(*) FILTER (WHERE kind = 'sale')::int AS receipts,
             COALESCE(SUM(CASE WHEN kind = 'sale' THEN total_cents ELSE -total_cents END), 0)::bigint AS sales_cents
           FROM sales
@@ -502,9 +506,12 @@ export async function analyticsRoutes(app: FastifyInstance) {
     "/api/analytics/stock-snapshots/capture",
     { preHandler: [requireRole(["owner", "manager", "stock_clerk"])] },
     async (req, reply) => {
-      const now = new Date();
-      const snapshotDate = now.toISOString().slice(0, 10);
-      const snapshotHour = now.getHours();
+      const settings = await getOrCreateStoreSettings();
+      const storeTz = settings.storeTimezone || env.storeTimezone;
+      const { dateStr: snapshotDate, hour: snapshotHour } = getDateAndHourInTimezone(
+        new Date(),
+        storeTz
+      );
 
       const topLiveRes = await db.execute(sql`
         WITH unfolded AS (
@@ -592,7 +599,9 @@ export async function analyticsRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: parsed.error.flatten() });
       }
       const data = parsed.data;
-      const resultsJson = await evaluateShiftExperiment(db, data);
+      const settings = await getOrCreateStoreSettings();
+      const storeTz = settings.storeTimezone || env.storeTimezone;
+      const resultsJson = await evaluateShiftExperiment(db, data, storeTz);
 
       const [created] = await db
         .insert(shiftExperiments)
@@ -627,6 +636,15 @@ export async function analyticsRoutes(app: FastifyInstance) {
         ""
       );
       if (workerBaseUrl) {
+        let parsedWorkerUrl: URL;
+        try {
+          parsedWorkerUrl = new URL(workerBaseUrl);
+        } catch {
+          return reply.status(500).send({ error: "Invalid ANALYTICS_WORKER_URL configuration." });
+        }
+        if (parsedWorkerUrl.protocol !== "http:" && parsedWorkerUrl.protocol !== "https:") {
+          return reply.status(500).send({ error: "ANALYTICS_WORKER_URL must use http or https." });
+        }
         try {
           const workerToken =
             process.env.ANALYTICS_WORKER_TOKEN?.trim() || env.analyticsWorkerToken;
@@ -635,6 +653,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
           const res = await fetch(`${workerBaseUrl}/recompute`, {
             method: "POST",
             headers,
+            redirect: "error",
             signal: AbortSignal.timeout(95_000),
           });
           if (res.status === 409) {
@@ -701,6 +720,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
           cwd: repoRoot,
           timeout: 90_000,
         });
+        req.log.info({ stdoutBytes: stdout.length }, "Local analytics recompute finished");
         const [diag] = await db
           .select()
           .from(analyticsShiftDiagnostics)
@@ -709,7 +729,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
         return {
           ok: true,
           mode: "local_dev_subprocess",
-          log: stdout.trim(),
+          log: "Local analytics recompute completed.",
           computedAt: diag?.computedAt ?? null,
         };
       } catch (err) {
@@ -823,12 +843,16 @@ export async function analyticsRoutes(app: FastifyInstance) {
         effectiveDays = Number.isFinite(raw) ? Math.min(730, Math.max(1, Math.trunc(raw))) : 30;
       }
 
+      const settings = await getOrCreateStoreSettings();
+      const storeTz = settings.storeTimezone || env.storeTimezone;
+
+      // Invariant: GrossSales - Discounts - ReturnsVoids - VATCollected === NetRevenue for both tax-inclusive and tax-exclusive sales & reversals (BD-12)
       const res = await db.execute(sql`
         SELECT
-          to_char(date_trunc('day', s.sold_at), 'YYYY-MM-DD') AS date,
+          to_char(date_trunc('day', s.sold_at AT TIME ZONE ${storeTz}), 'YYYY-MM-DD') AS date,
           COUNT(*) FILTER (WHERE s.kind = 'sale')::int AS receipts,
-          COALESCE(SUM(s.subtotal_cents) FILTER (WHERE s.kind = 'sale'), 0)::bigint AS gross_sales_cents,
-          COALESCE(SUM(CASE WHEN s.kind = 'sale' THEN s.discount_cents ELSE -s.discount_cents END), 0)::bigint AS discounts_cents,
+          COALESCE(SUM(s.total_cents + s.discount_cents) FILTER (WHERE s.kind = 'sale'), 0)::bigint AS gross_sales_cents,
+          COALESCE(SUM(s.discount_cents) FILTER (WHERE s.kind = 'sale'), 0)::bigint AS discounts_cents,
           COALESCE(SUM(s.total_cents) FILTER (WHERE s.kind IN ('void', 'refund')), 0)::bigint AS returns_voids_cents,
           COALESCE(SUM(CASE WHEN s.kind = 'sale' THEN s.tax_cents ELSE -s.tax_cents END), 0)::bigint AS vat_collected_cents,
           COALESCE(SUM(CASE WHEN s.kind = 'sale' THEN (s.total_cents - s.tax_cents) ELSE -(s.total_cents - s.tax_cents) END), 0)::bigint AS net_revenue_cents,

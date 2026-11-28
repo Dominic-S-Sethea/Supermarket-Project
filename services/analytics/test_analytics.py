@@ -774,3 +774,33 @@ def test_build_pg_connect_kwargs_special_char_password():
         "PGHOST": "ignored",
     })
     assert uri_kwargs == {"conninfo": "postgres://u:p@localhost:5433/db"}
+
+
+def test_audit_v2_analytics_hardening():
+    import inspect
+    import run_all
+
+    pipeline_src = inspect.getsource(run_all.run_pipeline)
+    assert "autocommit=True" in pipeline_src
+    assert "configure_session_timezone" in pipeline_src
+
+    tz_src = inspect.getsource(run_all.configure_session_timezone)
+    assert "set_config('TimeZone'" in tz_src
+    assert "pg_timezone_names" in tz_src
+
+    md_src = inspect.getsource(run_all.run_phantom_and_markdowns)
+    assert "ib.best_before_date >= CURRENT_DATE" in md_src
+
+    shift_src = inspect.getsource(run_all._run_shift_diagnostics_impl)
+    assert "WHERE status = 'active' OR results_json IS NULL" in shift_src
+    assert "hrs_per_day = SHIFT_HOURS[sk]" in shift_src
+
+    lp_src = inspect.getsource(run_all.run_loss_prevention_anomalies)
+    assert "set(sales_map.keys()) | set(no_sale_map.keys())" in lp_src
+
+    worker_src = inspect.getsource(run_all.create_worker_server)
+    assert "daemon_threads = True" in worker_src
+    assert "settimeout(10.0)" in worker_src
+
+    serve_src = inspect.getsource(run_all.serve_worker)
+    assert "SIGTERM" in serve_src

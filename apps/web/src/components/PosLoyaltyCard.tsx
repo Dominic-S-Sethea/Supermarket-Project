@@ -15,6 +15,7 @@ export interface AppliedCoupon {
   discountCents: number;
   minBasketCents: number;
   customerId: string | null;
+  rfmSegment?: string | null;
 }
 
 export function PosLoyaltyCard({
@@ -142,7 +143,11 @@ export function PosLoyaltyCard({
             <span className={`tag ${couponEligibleNow ? "tag-green" : "tag-amber"} mono`} style={{ fontSize: 11.5 }}>
               {couponEligibleNow
                 ? `-${formatMoney(appliedCoupon.discountCents)}`
-                : `Min ${formatMoney(appliedCoupon.minBasketCents)}`}
+                : appliedCoupon.rfmSegment && attachedCustomer?.rfmSegment !== appliedCoupon.rfmSegment
+                  ? `Segment: ${appliedCoupon.rfmSegment}`
+                  : appliedCoupon.customerId && appliedCoupon.customerId !== attachedCustomer?.id
+                    ? "Member required"
+                    : `Min ${formatMoney(appliedCoupon.minBasketCents)}`}
             </span>
           </span>
           <button

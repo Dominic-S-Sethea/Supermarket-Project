@@ -75,6 +75,7 @@ export async function posPaymentRoutes(app: FastifyInstance) {
           externalRef: built.externalRef,
           expiresAt,
           createdBy: req.authUser!.fullName,
+          createdByUserId: req.authUser!.id,
         })
         .returning();
 
@@ -104,6 +105,13 @@ export async function posPaymentRoutes(app: FastifyInstance) {
         .where(eq(paymentIntents.id, id))
         .limit(1);
       if (!intent) return reply.status(404).send({ error: "Payment intent not found." });
+      if (
+        req.authUser!.role === "cashier" &&
+        intent.createdByUserId &&
+        intent.createdByUserId !== req.authUser!.id
+      ) {
+        return reply.status(403).send({ error: "Access denied for another lane's payment intent." });
+      }
 
       if (intent.status === "pending" && new Date(intent.expiresAt).getTime() <= Date.now()) {
         const [expired] = await db
@@ -139,6 +147,16 @@ export async function posPaymentRoutes(app: FastifyInstance) {
           .where(eq(paymentIntents.id, id))
           .for("update");
         if (!intent) return { status: 404 as const, error: "Payment intent not found." };
+        if (
+          req.authUser!.role === "cashier" &&
+          intent.createdByUserId &&
+          intent.createdByUserId !== req.authUser!.id
+        ) {
+          return {
+            status: 403 as const,
+            error: "Access denied for another lane's payment intent.",
+          };
+        }
         if (intent.provider !== "mock_sandbox") {
           return {
             status: 403 as const,
@@ -214,23 +232,54 @@ export async function posPaymentRoutes(app: FastifyInstance) {
       if (!UuidSchema.safeParse(id).success) {
         return reply.status(400).send({ error: "Invalid payment intent ID format." });
       }
-      const [updated] = await db
-        .update(paymentIntents)
-        .set({ status: "cancelled" })
-        .where(and(eq(paymentIntents.id, id), eq(paymentIntents.status, "pending")))
-        .returning();
-      if (!updated) {
-        const [existing] = await db
+      const actor = req.authUser!;
+      const outcome = await db.transaction(async (tx) => {
+        const [existing] = await tx
           .select()
           .from(paymentIntents)
           .where(eq(paymentIntents.id, id))
-          .limit(1);
-        if (!existing) return reply.status(404).send({ error: "Payment intent not found." });
-        return reply
-          .status(409)
-          .send({ error: `Cannot cancel payment intent in "${existing.status}" state.` });
+          .for("update");
+        if (!existing) return { status: 404 as const, error: "Payment intent not found." };
+        if (
+          actor.role === "cashier" &&
+          existing.createdByUserId &&
+          existing.createdByUserId !== actor.id
+        ) {
+          return {
+            status: 403 as const,
+            error: "Access denied for another lane's payment intent.",
+          };
+        }
+        if (existing.status !== "pending") {
+          return {
+            status: 409 as const,
+            error: `Cannot cancel payment intent in "${existing.status}" state.`,
+          };
+        }
+        const [updated] = await tx
+          .update(paymentIntents)
+          .set({ status: "cancelled" })
+          .where(eq(paymentIntents.id, id))
+          .returning();
+        await tx.insert(auditLogs).values({
+          actor: actor.fullName,
+          actorUserId: actor.id,
+          action: "payment_intent_cancelled",
+          entityType: "payment_intent",
+          entityId: updated.id,
+          detailsJson: {
+            rail: updated.rail,
+            registerCode: updated.registerCode,
+            billReference: updated.billReference,
+            amountCents: updated.amountCents,
+          },
+        });
+        return { status: 200 as const, intent: updated };
+      });
+      if ("error" in outcome) {
+        return reply.status(outcome.status).send({ error: outcome.error });
       }
-      return { intent: updated };
+      return { intent: outcome.intent };
     }
   );
 

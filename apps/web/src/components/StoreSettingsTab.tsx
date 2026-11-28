@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import type { PaymentProviderKind, StoreSettingsDto } from "@supermarket/shared/dtos";
+import type { PaymentProviderKind, StoreSettingsDto, UserRole } from "@supermarket/shared/dtos";
 import { RefreshCw, Save, Store } from "lucide-react";
 import { apiGet, apiPatch } from "../api";
 
 export function StoreSettingsTab({
+  userRole = "owner",
   onSaved,
 }: {
+  userRole?: UserRole;
   onSaved?: () => void;
 }) {
+  const isOwner = userRole === "owner";
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -106,56 +109,59 @@ export function StoreSettingsTab({
     const fxNum = Number(secondaryFxRate);
     const stepNum = Number(secondaryRoundingStep);
     const skimUsd = Number(cashSkimLimitUsd);
-    if (!Number.isFinite(fxNum) || fxNum <= 0) {
-      setError("Secondary currency FX rate must be a positive number.");
-      return;
-    }
-    if (!Number.isFinite(stepNum) || stepNum < 1) {
-      setError("Secondary currency rounding step must be at least 1.");
-      return;
-    }
     if (!Number.isFinite(skimUsd) || skimUsd < 10) {
       setError("Cash drawer skim limit must be at least $10.00.");
       return;
     }
 
     const nextRailRates: Record<string, number> = { ...existingRailRates };
-    if (thbFxRate.trim()) {
-      const thbNum = Number(thbFxRate);
-      if (!Number.isFinite(thbNum) || thbNum <= 0) {
-        setError("PromptPay THB FX rate must be a positive number.");
+    if (isOwner) {
+      if (!Number.isFinite(fxNum) || fxNum < 0.0001) {
+        setError("Secondary currency FX rate must be at least 0.0001.");
         return;
       }
-      nextRailRates.THB = thbNum;
-    } else {
-      delete nextRailRates.THB;
-    }
-    if (sgdFxRate.trim()) {
-      const sgdNum = Number(sgdFxRate);
-      if (!Number.isFinite(sgdNum) || sgdNum <= 0) {
-        setError("PayNow SGD FX rate must be a positive number.");
+      if (!Number.isFinite(stepNum) || stepNum < 1) {
+        setError("Secondary currency rounding step must be at least 1.");
         return;
       }
-      nextRailRates.SGD = sgdNum;
-    } else {
-      delete nextRailRates.SGD;
+      if (thbFxRate.trim()) {
+        const thbNum = Number(thbFxRate);
+        if (!Number.isFinite(thbNum) || thbNum < 0.0001) {
+          setError("PromptPay THB FX rate must be at least 0.0001.");
+          return;
+        }
+        nextRailRates.THB = thbNum;
+      } else {
+        delete nextRailRates.THB;
+      }
+      if (sgdFxRate.trim()) {
+        const sgdNum = Number(sgdFxRate);
+        if (!Number.isFinite(sgdNum) || sgdNum < 0.0001) {
+          setError("PayNow SGD FX rate must be at least 0.0001.");
+          return;
+        }
+        nextRailRates.SGD = sgdNum;
+      } else {
+        delete nextRailRates.SGD;
+      }
     }
 
-    setSaving(true);
-    try {
-      const res = await apiPatch<{ settings: StoreSettingsDto }>("/api/store-settings", {
-        storeName: storeName.trim(),
-        legalName: legalName.trim(),
-        address: address.trim(),
+    const patchBody: Record<string, unknown> = {
+      storeName: storeName.trim(),
+      legalName: legalName.trim(),
+      address: address.trim(),
+      cashSkimLimitCents: Math.round(skimUsd * 100),
+      receiptHeader: receiptHeader.trim(),
+      receiptFooter: receiptFooter.trim(),
+    };
+    if (isOwner) {
+      Object.assign(patchBody, {
         taxId: taxId.trim(),
         primaryCurrency,
         secondaryCurrency: secondaryCurrency ? secondaryCurrency : null,
         secondaryFxRate: fxNum,
         secondaryRoundingStep: Math.round(stepNum),
         railFxRatesJson: Object.keys(nextRailRates).length > 0 ? nextRailRates : null,
-        cashSkimLimitCents: Math.round(skimUsd * 100),
-        receiptHeader: receiptHeader.trim(),
-        receiptFooter: receiptFooter.trim(),
         defaultQrRail,
         paymentProvider,
         khqrAccountId: khqrAccountId.trim(),
@@ -166,6 +172,11 @@ export function StoreSettingsTab({
         paynowUen: paynowUen.trim(),
         fiscalProvider,
       });
+    }
+
+    setSaving(true);
+    try {
+      const res = await apiPatch<{ settings: StoreSettingsDto }>("/api/store-settings", patchBody);
       hydrate(res.settings);
       setFeedback(
         `Saved store settings (${res.settings.primaryCurrency}${
@@ -204,8 +215,16 @@ export function StoreSettingsTab({
         </button>
       </div>
 
+      {!isOwner && (
+        <div className="banner banner-amber" role="status" style={{ marginBottom: 14 }}>
+          <span>
+            Signed in as <strong className="mono">{userRole}</strong>: Store identity, cash drawer skim limit, and receipt headers/footers are editable. Currency, FX rates, VAT/Tax ID, fiscal signing, and EMVCo QR settlement rails are owner-locked.
+          </span>
+        </div>
+      )}
+
       {error && (
-        <div className="banner banner-red" role="alert" style={{ marginBottom: 14 }}>
+        <div id="store-settings-error-banner" className="banner banner-red" role="alert" style={{ marginBottom: 14 }}>
           <span>{error}</span>
           <button type="button" className="btn btn-sm" onClick={() => setError(null)}>
             Dismiss
@@ -260,13 +279,14 @@ export function StoreSettingsTab({
               />
             </div>
             <div className="field">
-              <label htmlFor="settings-tax-id">VAT / Tax Registration ID</label>
+              <label htmlFor="settings-tax-id">VAT / Tax Registration ID {!isOwner ? "(Owner-only)" : ""}</label>
               <input
                 id="settings-tax-id"
                 className="input mono"
                 value={taxId}
                 onChange={(e) => setTaxId(e.target.value)}
-                required
+                disabled={!isOwner}
+                required={isOwner}
               />
             </div>
           </div>
@@ -289,6 +309,7 @@ export function StoreSettingsTab({
                   id="settings-primary-currency"
                   className="select"
                   value={primaryCurrency}
+                  disabled={!isOwner}
                   onChange={(e) =>
                     setPrimaryCurrency(e.target.value as "USD" | "EUR" | "THB" | "SGD")
                   }
@@ -305,6 +326,7 @@ export function StoreSettingsTab({
                   id="settings-secondary-currency"
                   className="select"
                   value={secondaryCurrency}
+                  disabled={!isOwner}
                   onChange={(e) => setSecondaryCurrency(e.target.value)}
                 >
                   <option value="KHR">KHR (Cambodian Riel ៛)</option>
@@ -322,11 +344,14 @@ export function StoreSettingsTab({
                   id="settings-fx-rate"
                   type="number"
                   step="any"
-                  min="0.01"
+                  min="0.0001"
                   className="input mono"
                   value={secondaryFxRate}
+                  disabled={!isOwner}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={error ? "store-settings-error-banner" : undefined}
                   onChange={(e) => setSecondaryFxRate(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -338,8 +363,11 @@ export function StoreSettingsTab({
                   min="1"
                   className="input mono"
                   value={secondaryRoundingStep}
+                  disabled={!isOwner}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={error ? "store-settings-error-banner" : undefined}
                   onChange={(e) => setSecondaryRoundingStep(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -351,6 +379,8 @@ export function StoreSettingsTab({
                   min="10"
                   className="input mono"
                   value={cashSkimLimitUsd}
+                  aria-invalid={Boolean(error)}
+                  aria-describedby={error ? "store-settings-error-banner" : undefined}
                   onChange={(e) => setCashSkimLimitUsd(e.target.value)}
                   required
                 />
@@ -361,6 +391,7 @@ export function StoreSettingsTab({
                   id="settings-fiscal-provider"
                   className="select"
                   value={fiscalProvider}
+                  disabled={!isOwner}
                   onChange={(e) =>
                     setFiscalProvider(e.target.value as "local_hash_chain" | "fiskaly_tse")
                   }
@@ -381,7 +412,7 @@ export function StoreSettingsTab({
             }}
           >
             <h3 style={{ margin: "0 0 10px", fontSize: 13.5 }}>
-              SE Asia EMVCo Dynamic QR Merchant Identifiers
+              SE Asia EMVCo Dynamic QR Merchant Identifiers {!isOwner ? "(Owner-locked)" : ""}
             </h3>
             <div className="form-grid">
               <div className="field">
@@ -390,6 +421,7 @@ export function StoreSettingsTab({
                   id="settings-default-qr-rail"
                   className="select"
                   value={defaultQrRail}
+                  disabled={!isOwner}
                   onChange={(e) =>
                     setDefaultQrRail(e.target.value as "khqr" | "promptpay" | "paynow")
                   }
@@ -405,6 +437,7 @@ export function StoreSettingsTab({
                   id="settings-payment-provider"
                   className="select"
                   value={paymentProvider}
+                  disabled={!isOwner}
                   onChange={(e) => setPaymentProvider(e.target.value as PaymentProviderKind)}
                 >
                   <option value="mock_sandbox">EMVCo Sandbox (Instant Simulate / Webhook)</option>
@@ -420,8 +453,9 @@ export function StoreSettingsTab({
                   id="settings-khqr-account"
                   className="input mono"
                   value={khqrAccountId}
+                  disabled={!isOwner}
                   onChange={(e) => setKhqrAccountId(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -430,6 +464,7 @@ export function StoreSettingsTab({
                   id="settings-khqr-merchant"
                   className="input mono"
                   value={khqrMerchantId}
+                  disabled={!isOwner}
                   onChange={(e) => setKhqrMerchantId(e.target.value)}
                 />
               </div>
@@ -439,8 +474,9 @@ export function StoreSettingsTab({
                   id="settings-khqr-bank"
                   className="input"
                   value={khqrAcquiringBank}
+                  disabled={!isOwner}
                   onChange={(e) => setKhqrAcquiringBank(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -449,8 +485,9 @@ export function StoreSettingsTab({
                   id="settings-khqr-city"
                   className="input"
                   value={khqrCity}
+                  disabled={!isOwner}
                   onChange={(e) => setKhqrCity(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -459,8 +496,9 @@ export function StoreSettingsTab({
                   id="settings-promptpay-proxy"
                   className="input mono"
                   value={promptpayProxy}
+                  disabled={!isOwner}
                   onChange={(e) => setPromptpayProxy(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -469,8 +507,9 @@ export function StoreSettingsTab({
                   id="settings-paynow-uen"
                   className="input mono"
                   value={paynowUen}
+                  disabled={!isOwner}
                   onChange={(e) => setPaynowUen(e.target.value)}
-                  required
+                  required={isOwner}
                 />
               </div>
               <div className="field">
@@ -481,10 +520,11 @@ export function StoreSettingsTab({
                   id="settings-thb-fx"
                   type="number"
                   step="any"
-                  min="0.01"
+                  min="0.0001"
                   placeholder="e.g. 35.0"
                   className="input mono"
                   value={thbFxRate}
+                  disabled={!isOwner}
                   onChange={(e) => setThbFxRate(e.target.value)}
                 />
               </div>
@@ -496,10 +536,11 @@ export function StoreSettingsTab({
                   id="settings-sgd-fx"
                   type="number"
                   step="any"
-                  min="0.01"
+                  min="0.0001"
                   placeholder="e.g. 1.35"
                   className="input mono"
                   value={sgdFxRate}
+                  disabled={!isOwner}
                   onChange={(e) => setSgdFxRate(e.target.value)}
                 />
               </div>

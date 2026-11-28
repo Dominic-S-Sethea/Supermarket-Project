@@ -36,6 +36,13 @@
       "when": 1795850000000,
       "tag": "0004_identity_shifts_integrity",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795940000000,
+      "tag": "0005_audit_v2_integrity",
+      "breakpoints": true
     }
   ]
 }

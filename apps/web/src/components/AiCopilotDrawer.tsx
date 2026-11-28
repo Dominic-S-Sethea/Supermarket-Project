@@ -300,13 +300,19 @@ export function AiCopilotDrawer({
           { tool: ev.tool!, args: ev.args ?? {}, summary: "running..." },
         ]);
       } else if (ev.type === "tool_result" && ev.tool) {
-        setLiveTools((prev) =>
-          prev.map((t, idx) =>
-            idx === prev.length - 1 && t.tool === ev.tool
-              ? { ...t, summary: ev.summary ?? "OK" }
-              : t
-          )
-        );
+        setLiveTools((prev) => {
+          const matchIdx = prev.findIndex(
+            (t) => t.tool === ev.tool && t.summary === "running..."
+          );
+          const targetIdx =
+            matchIdx >= 0
+              ? matchIdx
+              : prev.findIndex((t) => t.tool === ev.tool);
+          if (targetIdx < 0) return prev;
+          return prev.map((t, idx) =>
+            idx === targetIdx ? { ...t, summary: ev.summary ?? "OK" } : t
+          );
+        });
       } else if (ev.type === "delta" && ev.text) {
         setStreamingText((prev) => prev + ev.text);
       } else if (ev.type === "done" && ev.message) {

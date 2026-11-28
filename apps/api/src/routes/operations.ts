@@ -41,9 +41,11 @@ import {
   taxRates,
   users,
 } from "../db/index.js";
-import { buildZplBarcodeCommand, sanitizeZpl } from "../lib/helpers.js";
+import { env } from "../config/env.js";
+import { buildZplBarcodeCommand, getDateAndHourInTimezone, sanitizeZpl } from "../lib/helpers.js";
 import { depleteFefoBatchesTx, getLiveStockForProductsTx } from "../lib/stockLedger.js";
 import { requireRole } from "../plugins/auth.js";
+import { getOrCreateStoreSettings } from "../services/payments.js";
 
 const UuidSchema = z.string().uuid();
 
@@ -269,6 +271,11 @@ export async function operationsRoutes(app: FastifyInstance) {
       if (result.notFound === "phantom") {
         return reply.status(404).send({ error: "Phantom stock alert not found for this SKU." });
       }
+      const canSeeFinancials = ["owner", "manager", "accountant"].includes(req.authUser!.role);
+      if (!canSeeFinancials) {
+        const { varianceCostCents: _vc, ...pub } = result;
+        return pub;
+      }
       return result;
     }
   );
@@ -388,6 +395,9 @@ export async function operationsRoutes(app: FastifyInstance) {
       if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
 
       const actorName = req.authUser!.fullName;
+      const storeSettingsRow = await getOrCreateStoreSettings();
+      const storeTz = storeSettingsRow.storeTimezone || env.storeTimezone;
+      const { dateStr: storeTodayIso } = getDateAndHourInTimezone(new Date(), storeTz);
       const outcome = await db.transaction(async (tx) => {
         const [lockedBatch] = await tx
           .select()
@@ -397,6 +407,18 @@ export async function operationsRoutes(app: FastifyInstance) {
         if (!lockedBatch) return { errorStatus: 404 as const, error: "Inventory batch not found." };
         if (lockedBatch.qtyRemaining <= 0) {
           return { errorStatus: 400 as const, error: "Batch has 0 remaining units." };
+        }
+        if (lockedBatch.status === "expired" || lockedBatch.bestBeforeDate < storeTodayIso) {
+          return {
+            errorStatus: 409 as const,
+            error: "Cannot apply clearance markdown to an expired batch; write off as spoilage instead.",
+          };
+        }
+        if (lockedBatch.status !== "active" && lockedBatch.status !== "clearance") {
+          return {
+            errorStatus: 409 as const,
+            error: `Cannot apply dynamic markdown to batch in "${lockedBatch.status}" status.`,
+          };
         }
 
         const [lockedMd] = await tx
@@ -470,6 +492,13 @@ export async function operationsRoutes(app: FastifyInstance) {
             Math.round(((basePriceCents - promoPriceCents) * 10000) / Math.max(1, basePriceCents))
           )
         );
+        if (effectiveDiscountBp <= 0) {
+          return {
+            errorStatus: 400 as const,
+            error:
+              "Margin guard floor prevents any positive markdown discount on this batch at its current shelf price.",
+          };
+        }
 
         await tx
           .update(inventoryBatches)
@@ -770,21 +799,23 @@ ${buildZplBarcodeCommand(r.barcode)}
 
       const { planDate, shiftBucket } = parsed.data;
       const cutoff = new Date(Date.now() - 28 * 86400_000);
+      const settings = await getOrCreateStoreSettings();
+      const storeTz = settings.storeTimezone || env.storeTimezone;
 
-      // Compute trailing 28-day hourly averages for door entries and POS receipts
+      // Compute trailing 28-day hourly averages in storeTimezone for door entries and POS receipts
       const [ffRows, txRows] = await Promise.all([
         db.execute(sql`
           SELECT
-            EXTRACT(HOUR FROM ${storeFootfall.bucketStart})::int AS hr,
-            coalesce(sum(${storeFootfall.entries})::double precision / NULLIF(count(DISTINCT date(${storeFootfall.bucketStart})), 0), 0) AS avg_entries
+            EXTRACT(HOUR FROM (${storeFootfall.bucketStart} AT TIME ZONE ${storeTz}))::int AS hr,
+            coalesce(sum(${storeFootfall.entries})::double precision / NULLIF(count(DISTINCT (${storeFootfall.bucketStart} AT TIME ZONE ${storeTz})::date), 0), 0) AS avg_entries
           FROM ${storeFootfall}
           WHERE ${storeFootfall.bucketStart} >= ${cutoff}
           GROUP BY 1
         `),
         db.execute(sql`
           SELECT
-            EXTRACT(HOUR FROM ${sales.soldAt})::int AS hr,
-            coalesce(count(*)::double precision / NULLIF(count(DISTINCT date(${sales.soldAt})), 0), 0) AS avg_txns
+            EXTRACT(HOUR FROM (${sales.soldAt} AT TIME ZONE ${storeTz}))::int AS hr,
+            coalesce(count(*)::double precision / NULLIF(count(DISTINCT (${sales.soldAt} AT TIME ZONE ${storeTz})::date), 0), 0) AS avg_txns
           FROM ${sales}
           WHERE ${sales.kind} = 'sale' AND ${sales.soldAt} >= ${cutoff}
           GROUP BY 1
@@ -1515,6 +1546,16 @@ ${buildZplBarcodeCommand(r.barcode)}
 
       if (result.errorStatus) {
         return reply.status(result.errorStatus).send({ error: result.error });
+      }
+      const canSeeFinancials = ["owner", "manager", "accountant"].includes(req.authUser!.role);
+      if (!canSeeFinancials) {
+        const {
+          totalIngredientCostCents: _tic,
+          effectiveUnitCostCents: _euc,
+          ...pubBatch
+        } = result.batch;
+        const { unitCostCents: _uc, ...pubFefo } = result.fefoBatch;
+        return reply.status(201).send({ batch: pubBatch, fefoBatch: pubFefo });
       }
       return reply.status(201).send({ batch: result.batch, fefoBatch: result.fefoBatch });
     }

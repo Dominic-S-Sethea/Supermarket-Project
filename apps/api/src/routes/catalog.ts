@@ -32,7 +32,12 @@ import {
 import { invalidateEmbeddingCache } from "../ai/semantic.js";
 import { getPgErrorCode } from "../app.js";
 import { env } from "../config/env.js";
-import { buildZplBarcodeCommand, parseCsvRows, sanitizeZpl } from "../lib/helpers.js";
+import {
+  buildZplBarcodeCommand,
+  escapeLikePattern,
+  parseCsvRows,
+  sanitizeZpl,
+} from "../lib/helpers.js";
 import { requireAuth, requireRole } from "../plugins/auth.js";
 import { createRateLimiter } from "../plugins/security.js";
 
@@ -192,7 +197,7 @@ export async function catalogRoutes(app: FastifyInstance) {
   // High-speed paginated & searchable 3,000+ SKU catalog query (consistent live stock + net margin)
   app.get("/api/products", { preHandler: [requireAuth] }, async (req, reply) => {
     const q = req.query as Record<string, string | undefined>;
-    const search = (q.search ?? "").trim();
+    const search = (q.search ?? "").trim().slice(0, 120);
     const departmentId = q.departmentId?.trim() || undefined;
     const categoryId = q.categoryId?.trim() || undefined;
     const segment = q.segment?.trim() || undefined;
@@ -239,24 +244,37 @@ export async function catalogRoutes(app: FastifyInstance) {
     }
 
     if (search) {
-      const barcodeMatches = await db
-        .select({ productId: productBarcodes.productId })
-        .from(productBarcodes)
-        .where(ilike(productBarcodes.barcode, `%${search}%`))
-        .limit(50);
-      const bcProductIds = barcodeMatches.map((b) => b.productId);
+      const escapedPattern = `%${escapeLikePattern(search)}%`;
+      const [exactBcMatches, partialBcMatches] = await Promise.all([
+        db
+          .select({ productId: productBarcodes.productId })
+          .from(productBarcodes)
+          .where(eq(productBarcodes.barcode, search))
+          .limit(10),
+        db
+          .select({ productId: productBarcodes.productId })
+          .from(productBarcodes)
+          .where(ilike(productBarcodes.barcode, escapedPattern))
+          .limit(50),
+      ]);
+      const bcProductIds = Array.from(
+        new Set([
+          ...exactBcMatches.map((b) => b.productId),
+          ...partialBcMatches.map((b) => b.productId),
+        ])
+      );
       const searchCond =
         bcProductIds.length > 0
           ? or(
-              ilike(products.name, `%${search}%`),
-              ilike(products.sku, `%${search}%`),
-              ilike(products.brand, `%${search}%`),
+              ilike(products.name, escapedPattern),
+              ilike(products.sku, escapedPattern),
+              ilike(products.brand, escapedPattern),
               inArray(products.id, bcProductIds)
             )
           : or(
-              ilike(products.name, `%${search}%`),
-              ilike(products.sku, `%${search}%`),
-              ilike(products.brand, `%${search}%`)
+              ilike(products.name, escapedPattern),
+              ilike(products.sku, escapedPattern),
+              ilike(products.brand, escapedPattern)
             );
       conditions.push(searchCond!);
     }
@@ -452,7 +470,7 @@ export async function catalogRoutes(app: FastifyInstance) {
       .innerJoin(products, eq(productBarcodes.productId, products.id))
       .innerJoin(taxRates, eq(products.taxRateId, taxRates.id))
       .leftJoin(stockBaselines, eq(products.id, stockBaselines.productId))
-      .where(eq(productBarcodes.barcode, clean))
+      .where(and(eq(productBarcodes.barcode, clean), eq(products.active, true)))
       .limit(1);
 
     if (!found && pluLookupCandidates.length > 0) {
@@ -465,7 +483,7 @@ export async function catalogRoutes(app: FastifyInstance) {
         )
         .innerJoin(taxRates, eq(products.taxRateId, taxRates.id))
         .leftJoin(stockBaselines, eq(products.id, stockBaselines.productId))
-        .where(inArray(products.pluCode, pluLookupCandidates))
+        .where(and(inArray(products.pluCode, pluLookupCandidates), eq(products.active, true)))
         .limit(1);
     }
 
@@ -735,7 +753,10 @@ export async function catalogRoutes(app: FastifyInstance) {
   // Bulk CSV Onboarding Preview & Validation (RFC-4180 parser + GS1 check digits + DB tax_rates net margin)
   app.post(
     "/api/import/preview",
-    { preHandler: [requireRole(["owner", "manager"]), importLimiter] },
+    {
+      preHandler: [requireRole(["owner", "manager"]), importLimiter],
+      bodyLimit: 12 * 1024 * 1024,
+    },
     async (req, reply) => {
       const schema = z.object({
         csvText: z.string().min(1).max(5_000_000),
@@ -769,7 +790,7 @@ export async function catalogRoutes(app: FastifyInstance) {
       ]);
       const existingBarcodes = new Set(existingBarcodeRows.map((b) => b.barcode));
       const taxByCode = new Map(allTaxRates.map((t) => [t.code.toUpperCase(), t]));
-      const defaultTax = taxByCode.get("STD") ?? allTaxRates[0] ?? {
+      const defaultTax = taxByCode.get("VAT10") ?? taxByCode.get("STD") ?? allTaxRates[0] ?? {
         rateBp: 0,
         isInclusive: true,
         code: "STD",
@@ -860,7 +881,10 @@ export async function catalogRoutes(app: FastifyInstance) {
   // Commit validated CSV import rows into PostgreSQL (batched inserts + sanitized errors - H-06, H-11)
   app.post(
     "/api/import/commit",
-    { preHandler: [requireRole(["owner", "manager"]), importLimiter] },
+    {
+      preHandler: [requireRole(["owner", "manager"]), importLimiter],
+      bodyLimit: 12 * 1024 * 1024,
+    },
     async (req, reply) => {
       const schema = z.object({
         rows: z
@@ -870,10 +894,10 @@ export async function catalogRoutes(app: FastifyInstance) {
               name: z.string().trim().min(1).max(200),
               brand: z.string().trim().min(1).max(120),
               barcode: z.string().trim().min(4).max(32),
-              packQty: z.number().int().min(1),
+              packQty: z.number().int().min(1).max(10_000),
               packLabel: z.string().trim().min(1).max(64),
-              unitCostCents: z.number().int().min(0),
-              sellPriceCents: z.number().int().min(1),
+              unitCostCents: z.number().int().min(0).max(100_000_000),
+              sellPriceCents: z.number().int().min(1).max(100_000_000),
               categoryName: z.string().optional(),
               taxCode: z.string().optional(),
             })
@@ -890,7 +914,13 @@ export async function catalogRoutes(app: FastifyInstance) {
       const defaultCat = allCats[0];
       const catByLower = new Map(allCats.map((c) => [c.name.toLowerCase(), c]));
       const taxByCode = new Map(allTaxes.map((t) => [t.code.toUpperCase(), t]));
-      const defaultTax = taxByCode.get("STD") ?? allTaxes[0];
+      const defaultTax = taxByCode.get("VAT10") ?? taxByCode.get("STD") ?? allTaxes[0];
+      if (!defaultCat || !defaultTax) {
+        return reply.status(400).send({
+          error:
+            "Catalog categories and tax rates must be configured before importing products.",
+        });
+      }
 
       // Pre-validate all rows and batch-check existing SKUs & barcodes in 2 queries (eliminates N+1)
       const normalizedCandidates: {

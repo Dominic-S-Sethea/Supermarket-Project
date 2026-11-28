@@ -24,8 +24,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 12.21.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -45,8 +43,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 12.21.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -55,9 +51,7 @@ jobs:
       - run: pnpm --filter @supermarket/shared build
       - name: Run @supermarket/shared tests with coverage thresholds
         run: pnpm --filter @supermarket/shared test:coverage
-      - name: Run @supermarket/web unit & React component tests
-        run: pnpm --filter @supermarket/web test
-      - name: Collect @supermarket/web coverage report
+      - name: Run @supermarket/web unit & React component tests with coverage
         run: pnpm --filter @supermarket/web test:coverage
 
   analytics-and-rust:
@@ -101,8 +95,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 12.21.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -146,8 +138,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 12.21.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -166,7 +156,7 @@ jobs:
         run: pnpm build
       - name: Install Playwright Chromium & run E2E suite
         run: |
-          npx playwright install --with-deps chromium
+          pnpm exec playwright install --with-deps chromium
           pnpm test:e2e
       - name: Upload Playwright report on failure
         if: failure()
@@ -185,8 +175,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 12.21.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22

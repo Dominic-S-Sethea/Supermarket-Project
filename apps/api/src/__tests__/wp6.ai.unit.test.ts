@@ -57,12 +57,16 @@ describe("WP-6 AI copilot, safety rails, and analytics hardening", () => {
     }
   });
 
-  it("redacts API keys/tokens in sanitizeGeminiError and honors AbortSignal and timeout", async () => {
-    const rawErr = new Error("Request failed for AIzaSyDummySecretKey1234567890?key=abc123&token=xyz999");
+  it("redacts API keys/tokens/Bearer headers in sanitizeGeminiError and honors AbortSignal and timeout", async () => {
+    const rawErr = new Error(
+      'Request failed for AIzaSyDummySecretKey1234567890?key=abc123&token=xyz999 Authorization: Bearer secret_jwt_token_value {"apiKey":"json_secret_99"}'
+    );
     const sanitized = sanitizeGeminiError(rawErr);
     expect(sanitized).not.toContain("AIzaSyDummySecretKey");
     expect(sanitized).not.toContain("abc123");
     expect(sanitized).not.toContain("xyz999");
+    expect(sanitized).not.toContain("secret_jwt_token_value");
+    expect(sanitized).not.toContain("json_secret_99");
     expect(sanitized).toContain("[REDACTED_KEY]");
 
     const ac = new AbortController();
@@ -203,6 +207,20 @@ describe("WP-6 AI copilot, safety rails, and analytics hardening", () => {
       cappedCtx
     );
     expect(String(capped.error)).toMatch(/Proposal rate limit exceeded/i);
+
+    const abusiveBogo = await executeCopilotTool(
+      "propose_promotion",
+      {
+        name: "Buy 1 Get 5 Free",
+        promoType: "bogo",
+        productIds: ["01950000-0000-7000-8000-000000000002"],
+        buyQty: 1,
+        getQty: 5,
+        minMarginGuardBp: 1000,
+      },
+      baseCtx
+    );
+    expect(String(abusiveBogo.error)).toMatch(/BOGO|getQty|exceed/i);
   });
 
   it("hardens route TTL expiry, margin alert binding, SSE AbortController, negative-stock SQL, audit cache & DiD statistics", () => {

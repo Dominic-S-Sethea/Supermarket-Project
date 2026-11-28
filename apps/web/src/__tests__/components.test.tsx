@@ -1053,6 +1053,175 @@ describe("useSpatial3DPanels cursor-reactive 3D elevation & reduced motion", () 
   });
 });
 
+describe("Audit V1.0 Frontend Remediation Regression Suite (FE-03, FE-05, FE-06, FE-09, FE-15, FE-17)", () => {
+  const baseStoreSettings = {
+    id: "store-1",
+    code: "FLAGSHIP",
+    legalName: "SupermarketOS Flagship Co., Ltd.",
+    storeName: "SupermarketOS Flagship Market",
+    address: "123 Norodom Blvd",
+    taxId: "K001-990011223",
+    primaryCurrency: "USD",
+    secondaryCurrency: "THB",
+    secondaryFxRate: 35,
+    secondaryRoundingStep: 1,
+    cashSkimLimitCents: 50000,
+    receiptHeader: "Fresh Daily",
+    receiptFooter: "Thank you!",
+    defaultQrRail: "khqr" as const,
+    paymentProvider: "mock_sandbox" as const,
+    khqrAccountId: "flagship@aclb",
+    khqrMerchantId: null,
+    khqrAcquiringBank: "ABA Bank",
+    khqrCity: "Phnom Penh",
+    promptpayProxy: "0812345678",
+    paynowUen: "202412345A",
+    fiscalProvider: "local_hash_chain" as const,
+    updatedAt: new Date().toISOString(),
+  };
+
+  it("locks owner-only StoreSettingsTab fields for managers and omits them from PATCH payload (FE-03)", async () => {
+    const { StoreSettingsTab } = await import("../components/StoreSettingsTab");
+    let capturedPatchBody: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PATCH") {
+        capturedPatchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ settings: baseStoreSettings }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ settings: baseStoreSettings }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(<StoreSettingsTab userRole="manager" />);
+
+    const storeNameInput = await screen.findByLabelText(/Flagship Store Name/i);
+    expect(storeNameInput).toBeEnabled();
+    expect(screen.getByLabelText(/VAT \/ Tax Registration ID/i)).toBeDisabled();
+    expect(screen.getByLabelText(/Exchange Rate/i)).toBeDisabled();
+    expect(screen.getByLabelText(/KHQR Bakong Account ID/i)).toBeDisabled();
+
+    fireEvent.change(storeNameInput, { target: { value: "Flagship Uptown" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Store & QR Rail Settings/i }));
+
+    await waitFor(() => {
+      expect(capturedPatchBody).not.toBeNull();
+    });
+    expect(capturedPatchBody).toMatchObject({
+      storeName: "Flagship Uptown",
+      cashSkimLimitCents: 50000,
+    });
+    expect(capturedPatchBody).not.toHaveProperty("taxId");
+    expect(capturedPatchBody).not.toHaveProperty("secondaryFxRate");
+    expect(capturedPatchBody).not.toHaveProperty("khqrAccountId");
+  });
+
+  it("handles 2-decimal THB secondary cash, over-tender disablement, finalize error display & QR 409 paid recovery (FE-05, FE-06, FE-09)", async () => {
+    const { PosCheckoutModal } = await import("../components/PosCheckoutModal");
+    const onFinalize = vi.fn().mockResolvedValue({ ok: false, error: "Server rejected tender" });
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <PosCheckoutModal
+        open
+        initialTab="cash"
+        grandTotalCents={1000}
+        storeSettings={baseStoreSettings}
+        attachedCustomer={null}
+        simulatedOffline={false}
+        submittingSale={false}
+        onActiveQrChange={vi.fn()}
+        onFinalizeSale={onFinalize}
+        onClose={onClose}
+      />
+    );
+
+    // 175.00 THB @ 35 THB/USD == $5.00 (500c), NOT $0.05!
+    fireEvent.change(screen.getByLabelText(/Cash Tendered \(USD\)/i), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText(/Cash Tendered \(THB/i), { target: { value: "175" } });
+    fireEvent.click(screen.getByRole("button", { name: /Apply \$5\.00 Cash/i }));
+
+    // Apply second $5.00 cash leg -> $10.00 covered; verify finalize error renders inside modal
+    fireEvent.change(screen.getByLabelText(/Cash Tendered \(USD\)/i), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText(/Cash Tendered \(THB/i), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: /Apply \$5\.00 Cash/i }));
+
+    const finalizeBtn = screen.getByRole("button", { name: /Finalize Receipt \(\$10\.00\)/i });
+    expect(finalizeBtn).toBeEnabled();
+    fireEvent.click(finalizeBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/Server rejected tender/i);
+    });
+
+    // Basket total drops below applied tenders ($8.00 < $10.00) -> Finalize must be disabled (FE-06)
+    rerender(
+      <PosCheckoutModal
+        open
+        initialTab="cash"
+        grandTotalCents={800}
+        storeSettings={baseStoreSettings}
+        attachedCustomer={null}
+        simulatedOffline={false}
+        submittingSale={false}
+        onActiveQrChange={vi.fn()}
+        onFinalizeSale={onFinalize}
+        onClose={onClose}
+      />
+    );
+    expect(screen.getByRole("button", { name: /Finalize Receipt \(\$8\.00\)/i })).toBeDisabled();
+  });
+
+  it("moves focus into ConfirmActionButton confirm step and restores trigger focus on Escape (FE-15)", async () => {
+    const { ConfirmActionButton } = await import("../components/ConfirmActionButton");
+    const onConfirm = vi.fn();
+    render(
+      <ConfirmActionButton
+        label="Delete Tier"
+        confirmLabel="Confirm Delete"
+        onConfirm={onConfirm}
+      />
+    );
+
+    const trigger = screen.getByRole("button", { name: "Delete Tier" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const confirmBtn = screen.getByRole("button", { name: "Confirm Delete" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(confirmBtn);
+    });
+
+    fireEvent.keyDown(confirmBtn, { key: "Escape" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Delete Tier" }));
+    });
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("clears entered PIN and reason in PosSupervisorOverrideModal on close (FE-17)", async () => {
+    const { PosSupervisorOverrideModal } = await import("../components/PosHoldAndOverrideModals");
+    const { rerender } = render(
+      <PosSupervisorOverrideModal open onApproved={vi.fn()} onClose={vi.fn()} />
+    );
+
+    const pinInput = screen.getByLabelText(/^Supervisor PIN$/i);
+    const reasonInput = screen.getByLabelText(/Audited Reason/i);
+    fireEvent.change(pinInput, { target: { value: "9999" } });
+    fireEvent.change(reasonInput, { target: { value: "Damaged carton" } });
+    expect(pinInput).toHaveValue("9999");
+
+    rerender(<PosSupervisorOverrideModal open={false} onApproved={vi.fn()} onClose={vi.fn()} />);
+    rerender(<PosSupervisorOverrideModal open onApproved={vi.fn()} onClose={vi.fn()} />);
+
+    expect(screen.getByLabelText(/^Supervisor PIN$/i)).toHaveValue("");
+    expect(screen.getByLabelText(/Audited Reason/i)).toHaveValue("");
+  });
+});
+
 
 
 

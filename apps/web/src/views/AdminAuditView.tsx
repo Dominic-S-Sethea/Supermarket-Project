@@ -930,15 +930,15 @@ export function AdminAuditView({
       {subTab === "reconciliation" && (
         <div className="stack-md">
           {shiftSummary && (
-            <div className="kpi-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))" }}>
-              <div className="kpi-card">
+            <div className="kpi-strip">
+              <div className="kpi-tile">
                 <div className="kpi-label">Tracked Shifts</div>
                 <div className="kpi-value mono">{shiftSummary.summary.totalShifts}</div>
-                <div className="kpi-meta">
+                <div className="kpi-sub">
                   {shiftSummary.summary.openShifts} open · {shiftSummary.summary.closedShifts} closed
                 </div>
               </div>
-              <div className="kpi-card">
+              <div className="kpi-tile">
                 <div className="kpi-label">Net Cash Variance</div>
                 <div
                   className="kpi-value mono"
@@ -951,12 +951,12 @@ export function AdminAuditView({
                 >
                   {formatMoney(shiftSummary.summary.netVarianceCents)}
                 </div>
-                <div className="kpi-meta">Across closed blind Z-Reports</div>
+                <div className="kpi-sub">Across closed blind Z-Reports</div>
               </div>
-              <div className="kpi-card">
+              <div className="kpi-tile">
                 <div className="kpi-label">Flagged Shifts (≥ $5)</div>
                 <div className="kpi-value mono">{shiftSummary.summary.flaggedShifts}</div>
-                <div className="kpi-meta">Over/short requiring review</div>
+                <div className="kpi-sub">Over/short requiring review</div>
               </div>
             </div>
           )}
@@ -1105,37 +1105,34 @@ export function AdminAuditView({
                 const passedCount = latest.dqChecksJson.filter((c) => c.passed).length;
                 return (
                   <div className="stack-md">
-                    <div
-                      className="kpi-grid"
-                      style={{ gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))" }}
-                    >
-                      <div className="kpi-card">
+                    <div className="kpi-strip">
+                      <div className="kpi-tile">
                         <div className="kpi-label">Latest Run Status</div>
                         <div className="kpi-value">
                           <span className={`tag mono ${latest.dqPassed ? "tag-green" : "tag-red"}`}>
                             {latest.status.toUpperCase()}
                           </span>
                         </div>
-                        <div className="kpi-meta">
+                        <div className="kpi-sub">
                           {new Date(latest.finishedAt).toLocaleString()}
                         </div>
                       </div>
-                      <div className="kpi-card">
+                      <div className="kpi-tile">
                         <div className="kpi-label">Data-Quality Contracts</div>
                         <div className="kpi-value mono">
                           {passedCount} / {latest.dqChecksJson.length}
                         </div>
-                        <div className="kpi-meta">Post-run PostgreSQL invariant assertions</div>
+                        <div className="kpi-sub">Post-run PostgreSQL invariant assertions</div>
                       </div>
-                      <div className="kpi-card">
+                      <div className="kpi-tile">
                         <div className="kpi-label">Total Pipeline Duration</div>
                         <div className="kpi-value mono">{latest.elapsedSec.toFixed(2)}s</div>
-                        <div className="kpi-meta">{latest.stagesJson.length} stages executed</div>
+                        <div className="kpi-sub">{latest.stagesJson.length} stages executed</div>
                       </div>
-                      <div className="kpi-card">
+                      <div className="kpi-tile">
                         <div className="kpi-label">Tracked History</div>
                         <div className="kpi-value mono">{pipelineRuns.length} runs</div>
-                        <div className="kpi-meta">Bounded latest 50 executions</div>
+                        <div className="kpi-sub">Bounded latest 50 executions</div>
                       </div>
                     </div>
 
@@ -1284,7 +1281,7 @@ export function AdminAuditView({
 
       {subTab === "settings" && canManageSettings && (
         <Suspense fallback={<div className="panel">Loading store &amp; QR rail settings...</div>}>
-          <StoreSettingsTab onSaved={onSettingsSaved} />
+          <StoreSettingsTab userRole={userRole} onSaved={onSettingsSaved} />
         </Suspense>
       )}
       </div>

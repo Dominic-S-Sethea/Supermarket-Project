@@ -3,6 +3,7 @@ import {
   convertToSecondaryCurrency,
   formatCurrency,
   formatMeasure,
+  isZeroDecimalCurrency,
 } from "@supermarket/shared/money";
 import { CheckCircle2, Monitor, QrCode, ShoppingBag, Sparkles } from "lucide-react";
 import { QrCodeSvg } from "../components/QrCodeSvg";
@@ -77,7 +78,8 @@ export function CustomerDisplayView() {
       ? convertToSecondaryCurrency(
           state.grandTotalCents,
           state.secondaryFxRate,
-          state.secondaryRoundingStep
+          state.secondaryRoundingStep,
+          isZeroDecimalCurrency(state.secondaryCurrency)
         )
       : 0;
 
@@ -123,7 +125,7 @@ export function CustomerDisplayView() {
         </div>
       </header>
 
-      <main className="cfd-grid" aria-live="polite">
+      <main className="cfd-grid">
         {/* Left: Live Basket Items */}
         <section className="panel cfd-lines-panel" aria-label="Scanned items">
           <div className="panel-header" style={{ marginBottom: 12 }}>
@@ -237,7 +239,7 @@ export function CustomerDisplayView() {
 
         {/* Right: Dual-Currency Total Due + Live EMVCo QR */}
         <aside className="stack-md">
-          <section className="panel cfd-total-panel" aria-label="Amount due summary">
+          <section className="panel cfd-total-panel" aria-label="Amount due summary" aria-live="polite" aria-atomic="true">
             <div style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--ink-muted)" }}>
               Total Due ({state.primaryCurrency})
             </div>

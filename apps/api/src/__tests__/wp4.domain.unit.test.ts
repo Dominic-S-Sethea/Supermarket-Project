@@ -108,4 +108,38 @@ describe("WP-4 domain invariants, concurrency locks, and migration integrity", (
     );
     expect(evaluated.totalDiscountCents).toBe(30);
   });
+
+  it("registers migration 0005, privilege-safe pg_trgm constraints, and clearance auto-deactivation", () => {
+    const journalPath = path.join(apiRoot, "drizzle", "meta", "_journal.json");
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as {
+      entries: { idx: number; tag: string }[];
+    };
+    const entry0005 = journal.entries.find((e) => e.tag === "0005_audit_v2_integrity");
+    expect(entry0005?.idx).toBe(5);
+
+    const sql0005 = fs.readFileSync(
+      path.join(apiRoot, "drizzle", "0005_audit_v2_integrity.sql"),
+      "utf8"
+    );
+    for (const marker of [
+      "parked_baskets_hold_code_unique",
+      "created_by_user_id",
+      "uq_supplier_products_primary",
+      "gemini-2.5-flash",
+      "ON DELETE SET NULL",
+    ]) {
+      expect(sql0005).toContain(marker);
+    }
+    expect(sql0005).not.toContain("created_at");
+
+    const constraintsSrc = fs.readFileSync(
+      path.join(apiRoot, "src", "db", "applyConstraints.ts"),
+      "utf8"
+    );
+    expect(constraintsSrc).toContain("insufficient_privilege");
+    expect(constraintsSrc).toContain("uq_supplier_products_primary");
+
+    const ledgerSrc = fs.readFileSync(path.join(apiRoot, "src", "lib", "stockLedger.ts"), "utf8");
+    expect(ledgerSrc).toContain("deactivateClearancePromosIfExhaustedTx");
+  });
 });

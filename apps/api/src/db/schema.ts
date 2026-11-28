@@ -729,7 +729,7 @@ export const aiConversations = pgTable(
       .references(() => users.id, { onDelete: "restrict" }),
     title: text("title").notNull(),
     lastInteractionId: text("last_interaction_id"),
-    model: text("model").notNull().default("gemini-4-hydrogen"),
+    model: text("model").notNull().default("gemini-2.5-flash"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
@@ -755,9 +755,9 @@ export const aiProposedActions = pgTable(
   "ai_proposed_actions",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    conversationId: uuid("conversation_id")
-      .notNull()
-      .references(() => aiConversations.id, { onDelete: "restrict" }),
+    conversationId: uuid("conversation_id").references(() => aiConversations.id, {
+      onDelete: "set null",
+    }),
     messageId: uuid("message_id").references(() => aiMessages.id, { onDelete: "set null" }),
     actionType: text("action_type").notNull(), // create_po | update_price | create_promo
     title: text("title").notNull(),
@@ -1184,12 +1184,16 @@ export const paymentIntents = pgTable(
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     paidAt: timestamp("paid_at", { withTimezone: true }),
     createdBy: text("created_by").notNull(),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [
     index("idx_payment_intents_status_created").on(t.status, t.createdAt),
     index("idx_payment_intents_status_expires").on(t.status, t.expiresAt),
     index("idx_payment_intents_sale").on(t.saleId),
+    index("idx_payment_intents_created_by_user").on(t.createdByUserId),
   ]
 );
 
