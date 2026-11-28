@@ -674,7 +674,7 @@ describe("SupermarketOS API integration (against live PostgreSQL 3,120-SKU DB)",
       grnId = grnBody.grnId;
       expect(grnBody.marginAlertsTriggered).toBeGreaterThanOrEqual(1);
 
-      // Verify PO moved to partially_received and PO line receivedCases incremented to 2
+      // Verify PO moved to partially_received and PO line receivedCases incremented by paidCases only (1 paid; bonus case does not fulfill ordered PO qty)
       const [poAfterPartial] = await db
         .select()
         .from(purchaseOrders)
@@ -684,7 +684,7 @@ describe("SupermarketOS API integration (against live PostgreSQL 3,120-SKU DB)",
         .select()
         .from(purchaseOrderLines)
         .where(eq(purchaseOrderLines.poId, po.id));
-      expect(poLineAfterPartial.receivedCases).toBe(2);
+      expect(poLineAfterPartial.receivedCases).toBe(1);
 
       // 3. Apply suggested price -> rejects negative customPriceCents, then resolves alert and scales multi-pack barcodes
       const [createdAlert] = await db
@@ -3690,12 +3690,12 @@ describe("SupermarketOS API integration (against live PostgreSQL 3,120-SKU DB)",
       await db.delete(auditLogs).where(eq(auditLogs.entityId, overrideId));
       await db.delete(supervisorOverrides).where(eq(supervisorOverrides.id, overrideId));
     } finally {
+      if (createdSaleIds.length > 0) {
+        await cleanupSales(createdSaleIds);
+      }
       if (createdIntentIds.length > 0) {
         await db.delete(paymentIntents).where(inArray(paymentIntents.id, createdIntentIds));
         await db.delete(auditLogs).where(inArray(auditLogs.entityId, createdIntentIds));
-      }
-      if (createdSaleIds.length > 0) {
-        await cleanupSales(createdSaleIds);
       }
       if (createdBasketIds.length > 0) {
         await db.delete(parkedBaskets).where(inArray(parkedBaskets.id, createdBasketIds));

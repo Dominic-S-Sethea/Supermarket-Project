@@ -958,6 +958,7 @@ async function seed() {
         Math.floor(rng() * 60),
         Math.floor(rng() * 60)
       );
+      if (soldAt.getTime() > now.getTime()) continue;
 
       // Build basket with realistic co-purchase affinities
       const chosen = new Map<string, (typeof allProducts)[number]>();

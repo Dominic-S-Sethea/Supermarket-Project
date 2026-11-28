@@ -299,7 +299,7 @@ export function clearLoginFailures(username: string, ip?: string): void {
   const userKey = normalizeUserKey(username);
   ipLockouts.delete(normalizeIpKey(username, ip));
   const globalRec = globalLockouts.get(userKey);
-  if (globalRec && globalRec.lockedUntil <= Date.now()) {
+  if (globalRec && globalRec.lockedUntil > 0 && globalRec.lockedUntil <= Date.now()) {
     globalLockouts.delete(userKey);
   }
 }

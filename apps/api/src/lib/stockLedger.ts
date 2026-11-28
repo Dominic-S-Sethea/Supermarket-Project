@@ -18,15 +18,20 @@ export async function getLiveStockForProductsTx(
   const result = new Map<string, number>();
   if (uniqueIds.length === 0) return result;
 
+  const uuidArraySql = sql`ARRAY[${sql.join(
+    uniqueIds.map((id) => sql`${id}::uuid`),
+    sql`, `
+  )}]::uuid[]`;
+
   const res = await tx.execute(sql`
     WITH target_pids AS (
-      SELECT unnest(${uniqueIds}::uuid[]) AS id
+      SELECT unnest(${uuidArraySql}) AS id
     ),
     unfolded AS (
       SELECT product_id, COALESCE(SUM(qty_delta), 0)::int AS delta
       FROM stock_movements
       WHERE folded = false
-        AND product_id = ANY(${uniqueIds}::uuid[])
+        AND product_id = ANY(${uuidArraySql})
       GROUP BY product_id
     )
     SELECT

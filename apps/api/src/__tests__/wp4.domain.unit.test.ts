@@ -38,6 +38,12 @@ describe("WP-4 domain invariants, concurrency locks, and migration integrity", (
     expect(ledgerSrc).toContain("pg_try_advisory_xact_lock");
     expect(ledgerSrc).toContain("ORDER BY product_id ASC");
     expect(ledgerSrc).toContain("bestBeforeDate");
+    // Must construct explicit PostgreSQL ARRAY[...] rather than interpolating a JS array directly into ::uuid[]
+    expect(ledgerSrc).not.toContain("${uniqueIds}::uuid[]");
+    expect(ledgerSrc).toContain("ARRAY[${sql.join(");
+
+    const opsSrc = fs.readFileSync(path.join(apiRoot, "src", "routes", "operations.ts"), "utf8");
+    expect(opsSrc).toContain('reason: "trim_waste"');
   });
 
   it("aligns OpenAPI curated routes with live Fastify AI and POS routes", () => {

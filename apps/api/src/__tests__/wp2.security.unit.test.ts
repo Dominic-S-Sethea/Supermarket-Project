@@ -10,6 +10,7 @@ import {
 } from "../lib/helpers.js";
 import {
   checkLoginLockout,
+  clearLoginFailures,
   recordFailedLogin,
   resetLoginLockouts,
   unlockUserLogin,
@@ -32,6 +33,9 @@ describe("WP-2 security, migration 0003, lockout & POS bounds checks", () => {
     }
     expect(checkLoginLockout("owner", "10.0.0.1").locked).toBe(true);
     expect(checkLoginLockout("owner", "10.0.0.2").locked).toBe(false);
+
+    // Legitimate login from another IP clears that IP only and must NOT erase global brute-force counter
+    clearLoginFailures("owner", "10.0.0.99");
 
     // Remaining distributed failures reach 15 -> global lock blocks IP 2 as well
     for (let i = 6; i <= 15; i++) {

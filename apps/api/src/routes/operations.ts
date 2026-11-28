@@ -1448,6 +1448,20 @@ ${buildZplBarcodeCommand(r.barcode)}
           folded: false,
         });
 
+        // 4. Record trim/spoilage waste movement if > 0 (net-zero on stock, audited cost signal)
+        if (data.trimWasteUnits > 0) {
+          await tx.insert(stockMovements).values({
+            id: generateUuidV7(),
+            productId: outProd.id,
+            batchId: newFefoBatch.id,
+            qtyDelta: 0,
+            unitCostCents: effectiveUnitCostCents,
+            reason: "trim_waste",
+            refId: batchId,
+            folded: false,
+          });
+        }
+
         // Update finished product MWAC using pre-production live stock + newly produced batch cost
         const updatedAvgCostCents = computeMovingWeightedAvgCostCents(
           currentOutStock,
