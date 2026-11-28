@@ -2400,7 +2400,9 @@ describe("SupermarketOS API integration (against live PostgreSQL 3,120-SKU DB)",
       id: testBatchId,
       productId: prod.id,
       lotCode: `LOT-W2B-${Date.now()}`,
-      bestBeforeDate: "2020-01-01", // earliest expiry so FEFO picks this batch first
+      // Today's UTC date: strictly earlier than seeded (+4d..+360d) batches so FEFO picks it first,
+      // while still unexpired so voiding restores qtyRemaining instead of triggering expired-return quarantine.
+      bestBeforeDate: new Date().toISOString().slice(0, 10),
       unitCostCents: origAvgCost,
       qtyReceived: 5,
       qtyRemaining: 5,

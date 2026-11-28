@@ -1,6 +1,16 @@
 import crypto from "node:crypto";
-import { isValidIanaTimezone } from "@supermarket/shared";
 import { z } from "zod";
+
+function isValidIanaTimezone(tz: string): boolean {
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const LEGACY_INSECURE_SECRET = "supermarket-os-dev-secret-2026";
 const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString("hex");

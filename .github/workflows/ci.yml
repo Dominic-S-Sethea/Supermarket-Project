@@ -146,6 +146,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @supermarket/shared build
       - name: Migrate, seed & verify 2x analytics pipeline idempotency
         run: |
           pnpm db:migrate
