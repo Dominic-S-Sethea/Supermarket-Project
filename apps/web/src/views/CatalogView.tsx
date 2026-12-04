@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { buildValidEan13 } from "@supermarket/shared/barcodes";
 import type { UserRole } from "@supermarket/shared/dtos";
 import { computeLegalUnitPrice, formatBp, formatMeasure, formatMoney } from "@supermarket/shared/money";
 import { Download, Search, Sparkles, Upload } from "lucide-react";
 import { apiDelete, apiGet, apiPatch, apiPost } from "../api";
+import { trackUxEvent } from "../lib/uxTracker";
 import {
   CatalogCsvImportModal,
   CatalogInspectorDrawer,
@@ -37,6 +38,7 @@ export function CatalogView({
   const canEditCatalog = userRole === "owner" || userRole === "manager";
   const canCycleCount =
     userRole === "owner" || userRole === "manager" || userRole === "stock_clerk";
+  const canSeeFinancials = userRole !== "stock_clerk" && userRole !== "cashier";
 
   const [search, setSearch] = useState("");
   const [semanticMode, setSemanticMode] = useState(false);
@@ -70,6 +72,31 @@ export function CatalogView({
   const [preview, setPreview] = useState<CsvPreviewResponse | null>(null);
   const [importNotice, setImportNotice] = useState<StatusNotice | null>(null);
   const [importBusy, setImportBusy] = useState(false);
+  const lastZeroSearchRef = useRef<string | null>(null);
+
+  const reportZeroSearchIfNeeded = useCallback(
+    (resultCount: number, mode: "semantic" | "standard") => {
+      const trimmedSearch = search.trim();
+      if (trimmedSearch.length > 0 && resultCount === 0) {
+        const dedupeKey = `${mode}:${deptId}:${segment}:${trimmedSearch}`;
+        if (lastZeroSearchRef.current !== dedupeKey) {
+          lastZeroSearchRef.current = dedupeKey;
+          trackUxEvent({
+            eventType: "search_zero_results",
+            targetId: "catalog-search-input",
+            targetLabel: "Catalog Search",
+            metadata: {
+              queryLength: trimmedSearch.length,
+              mode,
+            },
+          });
+        }
+      } else {
+        lastZeroSearchRef.current = null;
+      }
+    },
+    [search, deptId, segment]
+  );
 
   const openInspector = (item: CatalogProductItem) => {
     setSelected(item);
@@ -99,6 +126,7 @@ export function CatalogView({
           if (!prev) return prev;
           return res.items.find((i) => i.id === prev.id) ?? prev;
         });
+        reportZeroSearchIfNeeded(res.items.length, "semantic");
         return;
       }
 
@@ -116,6 +144,7 @@ export function CatalogView({
       );
       if (signal?.aborted) return;
       setData(res);
+      reportZeroSearchIfNeeded(res.items.length, "standard");
       setSelected((prev) => {
         if (!prev) return prev;
         return res.items.find((i) => i.id === prev.id) ?? prev;
@@ -129,7 +158,7 @@ export function CatalogView({
         setLoading(false);
       }
     }
-  }, [page, search, deptId, segment, semanticMode]);
+  }, [page, search, deptId, segment, semanticMode, reportZeroSearchIfNeeded]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -488,9 +517,9 @@ export function CatalogView({
                 <th>Product &amp; Brand</th>
                 <th>Department</th>
                 <th>Multi-UOM Barcodes</th>
-                <th className="text-right">Base Cost</th>
+                {canSeeFinancials && <th className="text-right">Base Cost</th>}
                 <th className="text-right">Single Price</th>
-                <th className="text-right">Margin</th>
+                {canSeeFinancials && <th className="text-right">Margin</th>}
                 <th className="text-right">On Hand</th>
                 <th>ABC-XYZ</th>
               </tr>
@@ -498,11 +527,11 @@ export function CatalogView({
             <tbody>
               {loading && data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={9}>Searching catalog...</td>
+                  <td colSpan={canSeeFinancials ? 9 : 7}>Searching catalog...</td>
                 </tr>
               ) : data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ textAlign: "center", color: "var(--ink-muted)", padding: "24px 12px" }}>
+                  <td colSpan={canSeeFinancials ? 9 : 7} style={{ textAlign: "center", color: "var(--ink-muted)", padding: "24px 12px" }}>
                     No SKUs matched your current search or filter criteria.
                   </td>
                 </tr>
@@ -572,32 +601,36 @@ export function CatalogView({
                           ))}
                         </div>
                       </td>
-                      <td className="text-right mono">
-                        {typeof item.avgCostCents === "number" ? formatMoney(item.avgCostCents) : "—"}
-                      </td>
+                      {canSeeFinancials && (
+                        <td className="text-right mono">
+                          {typeof item.avgCostCents === "number" ? formatMoney(item.avgCostCents) : "—"}
+                        </td>
+                      )}
                       <td className="text-right mono">
                         <div style={{ fontWeight: 600 }}>{formatMoney(item.primarySellPriceCents)}</div>
                         {legalUnitPrice && (
                           <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{legalUnitPrice}</div>
                         )}
                       </td>
-                      <td className="text-right">
-                        {typeof item.marginBp === "number" ? (
-                          <span
-                            className={`tag mono ${
-                              item.marginBp < (item.minMarginBp ?? 0)
-                                ? "tag-red"
-                                : item.marginBp >= 2600
-                                  ? "tag-green"
-                                  : "tag-neutral"
-                            }`}
-                          >
-                            {formatBp(item.marginBp)}
-                          </span>
-                        ) : (
-                          <span style={{ color: "var(--ink-muted)" }}>—</span>
-                        )}
-                      </td>
+                      {canSeeFinancials && (
+                        <td className="text-right">
+                          {typeof item.marginBp === "number" ? (
+                            <span
+                              className={`tag mono ${
+                                item.marginBp < (item.minMarginBp ?? 0)
+                                  ? "tag-red"
+                                  : item.marginBp >= 2600
+                                    ? "tag-green"
+                                    : "tag-neutral"
+                              }`}
+                            >
+                              {formatBp(item.marginBp)}
+                            </span>
+                          ) : (
+                            <span style={{ color: "var(--ink-muted)" }}>—</span>
+                          )}
+                        </td>
+                      )}
                       <td className="text-right mono">
                         <span
                           style={{

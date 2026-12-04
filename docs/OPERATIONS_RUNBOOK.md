@@ -11,10 +11,14 @@ Start from `.env.production.template` (copy to `.env`, set `chmod 600 .env`) and
 - **Session Signing & Rotation:**
   - `AUTH_SECRET` (**REQUIRED**, >= 32 random chars; never use legacy dev strings).
   - `AUTH_SECRET_PREVIOUS` for zero-downtime key rotation: deploy with the new secret in `AUTH_SECRET` and old secret in `AUTH_SECRET_PREVIOUS` for at least one session TTL window before removing `AUTH_SECRET_PREVIOUS`.
-- **Worker & Webhook Authentication:**
+- **Worker, Fiscal, & Webhook Authentication:**
+  - `FISCAL_SIGNING_SECRET` (**REQUIRED**, >= 32 random chars for tamper-evident POS fiscal journal signing).
   - `ANALYTICS_WORKER_TOKEN` (**REQUIRED** on both `api` and `analytics`).
   - `PAYMENT_WEBHOOK_SECRET` (**REQUIRED** for HMAC-SHA256 payment webhook verification).
   - `METRICS_TOKEN` recommended when exposing `/api/metrics` across private networks.
+- **Optional MCP Gateway (`--profile mcp`):**
+  - Keep `MCP_ENABLED=false` and `MCP_GATEWAY_SECRET=` blank by default when external MCP clients are not enabled (the standard `api` service boots cleanly without it).
+  - When starting the optional MCP gateway (`docker compose --env-file .env -f infra/docker-compose.prod.yml --profile mcp up -d`), `MCP_GATEWAY_SECRET` is **REQUIRED** (>= 32 random chars; enforced by `infra/docker-compose.prod.yml`).
 - **TLS & Browser Security:**
   - Terminate TLS at your upstream load balancer/ingress and set `X-Forwarded-Proto: https` and `COOKIE_SECURE=true`.
   - Nginx emits `Strict-Transport-Security` only when `$smos_effective_scheme` is `https`, preventing plain-HTTP LAN cache lockout.
@@ -67,11 +71,17 @@ BOOTSTRAP_OWNER_USERNAME=owner BOOTSTRAP_OWNER_PIN="<8+-char-secret-pin>" \
   - `POST /api/admin/customers/:id/anonymize`: Scrubs `fullName`, `phone`, `email`, and parked basket labels while keeping FK-restricted financial and loyalty ledgers intact.
   - `POST /api/admin/retention/purge`: Deletes expired/revoked `user_sessions` and aged unreferenced `ai_messages`.
 
-## 5. Pre-Cutover Release Gate Checklist
+## 5. Observability & Pre-Cutover Release Gate Checklist
+
+- **Prometheus Stream Gauges (`/api/metrics`):**
+  - `supermarket_sse_active_streams{stream="ai_copilot"}` tracks open AI Copilot SSE streams.
+  - `supermarket_sse_active_streams{stream="stock_events"}` tracks open live inventory/POS SSE streams (with periodic session revalidation and max stream TTL).
+- **Database Isolation Safety:**
+  - Never run migrations, tests, `analytics:run`, `stress-test.mjs`, or `scripts/docker-smoke.sh` against the live development database `supermarket_os` or dev ports `4000`/`5173`. Always target isolated `supermarket_os_test` (or `supermarket_os_e2e` for Playwright).
 
 1. `pnpm lint` exits 0 (`oxlint --deny-warnings`).
 2. `pnpm typecheck` and `pnpm build` succeed cleanly across `@supermarket/shared`, `@supermarket/api`, and `@supermarket/web`.
 3. `uv --directory services/analytics run --frozen pytest -v` passes.
-4. `pnpm --filter @supermarket/api test` passes against an isolated test PostgreSQL 16 instance (`DATABASE_URL_TEST`).
-5. `bash scripts/docker-smoke.sh` and `bash scripts/db-backup-verify.sh` pass against containerized PostgreSQL 16.
-6. Confirm `.env` contains non-default `POSTGRES_PASSWORD`, `AUTH_SECRET`, `ANALYTICS_WORKER_TOKEN`, `PAYMENT_WEBHOOK_SECRET`, and `VITE_ENABLE_DEMO_LOGIN=false`.
+4. `pnpm --filter @supermarket/api test` passes against an isolated test PostgreSQL 16 instance (`DATABASE_URL_TEST` pointing to `supermarket_os_test`).
+5. `POSTGRES_DB=supermarket_os_test bash scripts/docker-smoke.sh` and `bash scripts/db-backup-verify.sh` pass against containerized PostgreSQL 16.
+6. Confirm `.env` contains non-default `POSTGRES_PASSWORD`, `AUTH_SECRET`, `FISCAL_SIGNING_SECRET`, `ANALYTICS_WORKER_TOKEN`, `PAYMENT_WEBHOOK_SECRET`, and `VITE_ENABLE_DEMO_LOGIN=false` (plus `MCP_GATEWAY_SECRET` >= 32 chars if `--profile mcp` is enabled).

@@ -639,6 +639,24 @@ def test_analytics_http_worker_fails_closed_without_token_and_binds_loopback(mon
         thread.join(timeout=2.0)
 
 
+def test_analytics_http_worker_never_disables_auth_on_non_loopback_bind(monkeypatch):
+    from run_all import create_worker_server
+
+    monkeypatch.delenv("ANALYTICS_WORKER_TOKEN", raising=False)
+    monkeypatch.setenv("ANALYTICS_ALLOW_UNAUTHENTICATED_DEV", "true")
+
+    server, auth_required = create_worker_server(
+        host="0.0.0.0",
+        port=0,
+        worker_token="",
+        pipeline_fn=lambda: {"ok": True},
+    )
+    try:
+        assert auth_required is True
+    finally:
+        server.server_close()
+
+
 def test_measured_unit_valuation_and_markdown_scaling():
     import inspect
     from run_all import (
@@ -804,3 +822,201 @@ def test_audit_v2_analytics_hardening():
 
     serve_src = inspect.getsource(run_all.serve_worker)
     assert "SIGTERM" in serve_src
+
+
+def test_analytics_worker_returns_409_on_advisory_lock_busy():
+    import threading
+    import urllib.error
+    import urllib.request
+    from run_all import PipelineBusyError, create_worker_server
+
+    def busy_pipeline():
+        raise PipelineBusyError("Advisory lock 72839105 held by another worker.")
+
+    server, auth_required = create_worker_server(
+        host="127.0.0.1",
+        port=0,
+        worker_token="unit-worker-secret",
+        pipeline_fn=busy_pipeline,
+    )
+    assert auth_required is True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/recompute",
+            method="POST",
+            data=b"",
+            headers={"Authorization": "Bearer unit-worker-secret"},
+        )
+        try:
+            urllib.request.urlopen(req)
+            assert False, "Expected 409 when pipeline advisory lock is busy"
+        except urllib.error.HTTPError as err:
+            assert err.code == 409
+            payload = json.loads(err.read().decode("utf-8"))
+            assert payload["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_p1_7_supplier_otif_base_units_and_blind_dock_cost_variance():
+    # Base-unit OTIF (cases + loose units):
+    # PO ordered 2 cases * 12 = 24 units; delivered 1 case * 12 + 12 loose = 24 units -> in full (100%).
+    # Second PO ordered 24 units; delivered 1 case * 12 + 10 loose = 22 units -> short (not in full).
+    # Unbilled blind_dock (invoice_cost_cents=0) must be excluded from cost-variance checks & denominator.
+    deliveries_only_blind = [
+        {"lead_days": 2.0, "ordered_units": 24, "received_units": 24, "po_cost_cents": 24_000, "invoice_cost_cents": 0},
+        {"lead_days": 2.0, "ordered_units": 24, "received_units": 24, "po_cost_cents": 24_000, "invoice_cost_cents": 0},
+    ]
+    res_blind = compute_supplier_otif_metrics(deliveries_only_blind, expected_lead_days=2)
+    assert res_blind["in_full_rate_pct"] == 100.0
+    assert res_blind["otif_rate_pct"] == 100.0
+    assert res_blind["cost_variance_rate_pct"] == 0.0
+    assert res_blind["grade"] == "A"
+
+    # Mixed: 1 unbilled blind_dock (0 billed) + 1 billed supplier_invoice matching PO + 1 billed supplier_invoice overcharged
+    # Cost variance rate = 1 / 2 billed deliveries = 50.0% (NOT 2/3 or 1/3).
+    deliveries_mixed = [
+        {"lead_days": 2.0, "ordered_units": 24, "received_units": 24, "po_cost_cents": 24_000, "invoice_cost_cents": 0},
+        {"lead_days": 2.0, "ordered_units": 24, "received_units": 22, "po_cost_cents": 24_000, "invoice_cost_cents": 24_000},
+        {"lead_days": 2.0, "ordered_units": 24, "received_units": 24, "po_cost_cents": 24_000, "invoice_cost_cents": 28_000},
+    ]
+    res_mixed = compute_supplier_otif_metrics(deliveries_mixed, expected_lead_days=2)
+    assert res_mixed["in_full_rate_pct"] == 66.7
+    assert res_mixed["otif_rate_pct"] == 66.7
+    assert res_mixed["cost_variance_rate_pct"] == 50.0
+
+
+def test_p1_7_run_supplier_scorecards_pre_aggregates_base_units_and_invoices():
+    import inspect
+    import run_all
+
+    sup_src = inspect.getsource(run_all.run_supplier_scorecards)
+    # Must pre-aggregate PO lines, GRN lines, and non-rejected supplier_invoices in separate CTEs
+    assert "pol_agg AS" in sup_src
+    assert "gl_agg AS" in sup_src
+    assert "inv_agg AS" in sup_src
+    assert "pol.ordered_cases * pol.case_qty" in sup_src
+    assert "gl.paid_cases * gl.case_qty + gl.loose_units" in sup_src
+    assert "si.total_billed_cents" in sup_src
+    assert "si.payment_status <> 'rejected'" in sup_src
+    assert "gr.receipt_mode = 'blind_dock'" in sup_src
+    assert "GROUP BY gr.supplier_id, gr.po_id" in sup_src
+
+    # Verify end-to-end execution of run_supplier_scorecards with a fake DB connection
+    executed_queries: list[str] = []
+    inserted_records: list[tuple] = []
+
+    class FakeCursor:
+        def __init__(self):
+            self._rows: list[tuple] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed_queries.append(sql)
+            if "FROM suppliers" in sql:
+                self._rows = [("sup-1", 3)]
+            elif "WITH pol_agg AS" in sql:
+                # Simulate 1 unbilled blind_dock PO (24 ordered base units, 24 received via 1 case*12 + 12 loose, 0 billed)
+                # and 1 billed PO (48 ordered, 48 received, 48_000 PO cost, 48_000 supplier_invoice billed)
+                self._rows = [
+                    ("sup-1", 2.0, 24, 24, 24_000, 0),
+                    ("sup-1", 2.5, 48, 48, 48_000, 48_000),
+                ]
+            elif "FROM goods_receipts" in sql:
+                self._rows = [("sup-1", 2)]
+            elif "FROM grn_variances" in sql:
+                self._rows = [("sup-1", 0)]
+            elif "FROM purchase_orders" in sql:
+                self._rows = [("sup-1", 2)]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return self._rows
+
+        def executemany(self, sql, rows):
+            executed_queries.append(sql)
+            inserted_records.extend(rows)
+
+    class FakeTx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def transaction(self):
+            return FakeTx()
+
+    std_map = run_all.run_supplier_scorecards(FakeConn())
+    assert "sup-1" in std_map
+    assert len(inserted_records) == 1
+    rec = inserted_records[0]
+    # (supplier_id, po_count, grn_count, on_time, in_full, otif, cost_var, avg_lead, std_lead, var_cents, grade)
+    assert rec[0] == "sup-1"
+    assert rec[3] == 100.0  # on_time_rate_pct
+    assert rec[4] == 100.0  # in_full_rate_pct
+    assert rec[5] == 100.0  # otif_rate_pct
+    assert rec[6] == 0.0    # cost_variance_rate_pct (unbilled blind_dock did NOT inflate!)
+    assert rec[10] == "A"   # grade
+
+
+def test_p2_15_quarantine_stock_subtracted_from_sellable_on_hand():
+    import inspect
+    import run_all
+
+    assert run_all.compute_sellable_on_hand(20, 6) == 14
+    assert run_all.compute_sellable_on_hand(5, 10) == 0
+    assert run_all.compute_sellable_on_hand(10, -3) == 10
+    assert run_all.compute_sellable_on_hand(-4, 2) == 0
+
+    for fn in (run_all._run_abc_xyz_and_forecasts_impl, run_all.run_phantom_and_markdowns):
+        src = inspect.getsource(fn)
+        assert "location_stock_balances" in src
+        assert "inventory_locations" in src
+        assert "il.location_type = 'quarantine' OR il.code = 'QUARANTINE'" in src
+        assert "GREATEST(0, COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0) - COALESCE(q.qty, 0))" in src
+
+
+def test_p1_7_and_p2_15_otif_boundary_and_quarantine_edge_cases():
+    import run_all
+
+    # Empty deliveries -> fallback defaults without ZeroDivisionError
+    empty = compute_supplier_otif_metrics([], expected_lead_days=0)
+    assert empty["otif_rate_pct"] == 100.0
+    assert empty["cost_variance_rate_pct"] == 0.0
+    assert empty["avg_lead_time_days"] == 1.0
+
+    # Lead time exact +0.5d grace boundary vs +0.51d late; ordered_units=0 stays in-full; po_cost=0 skipped from cost variance
+    edge = compute_supplier_otif_metrics(
+        [
+            {"lead_days": 3.5, "ordered_units": 0, "received_units": 0, "po_cost_cents": 0, "invoice_cost_cents": 5000},
+            {"lead_days": 3.51, "ordered_units": 10, "received_units": 10, "po_cost_cents": 1000, "invoice_cost_cents": 1010},
+            {"lead_days": 2.0, "ordered_units": 10, "received_units": 10, "po_cost_cents": 1000, "invoice_cost_cents": 1011},
+        ],
+        expected_lead_days=3,
+    )
+    assert edge["on_time_rate_pct"] == 66.7
+    assert edge["in_full_rate_pct"] == 100.0
+    assert edge["otif_rate_pct"] == 66.7
+    # Only the 1011 vs 1000 (diff 11 > max(10, 10)) triggers cost variance across 2 cost-checked deliveries -> 50.0%
+    assert edge["cost_variance_rate_pct"] == 50.0
+
+    # Sellable on-hand boundary with 0 / equal / exceeding quarantine
+    assert run_all.compute_sellable_on_hand(0, 0) == 0
+    assert run_all.compute_sellable_on_hand(12, 12) == 0
+    assert run_all.compute_sellable_on_hand(12, 999) == 0

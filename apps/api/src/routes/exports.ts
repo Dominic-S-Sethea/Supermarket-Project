@@ -1,19 +1,29 @@
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, gte, lte, sql, type SQL } from "drizzle-orm";
+import { maskStoredValueCode, UxTelemetryQuerySchema } from "@supermarket/shared";
+import { and, asc, desc, eq, gte, lte, sql, type SQL } from "drizzle-orm";
 import {
   auditLogs,
+  customers,
   db,
+  fiscalJournalEntries,
   goodsReceipts,
   grnVariances,
+  inventoryLocations,
+  lowStockAlerts,
   posShifts,
   products,
   purchaseOrders,
+  stockTransfers,
+  storedValueAccounts,
+  supplierInvoices,
   suppliers,
 } from "../db/index.js";
 import { env } from "../config/env.js";
 import { buildCsvDocument } from "../lib/helpers.js";
 import { requireRole } from "../plugins/auth.js";
 import { createRateLimiter } from "../plugins/security.js";
+import { verifyRegisterFiscalChains } from "../services/fiscal.js";
+import { buildUxTelemetryDashboard } from "./telemetry.js";
 
 function parseDateRangeBounds(q: { from?: string; to?: string }): {
   fromDate?: Date;
@@ -330,6 +340,613 @@ export async function exportRoutes(app: FastifyInstance) {
     return csv;
   });
 
+  // 4b. Product UX Behavior & Usability Friction Exports (owner only)
+  const uxTelemetryRoles = [requireRole(["owner"]), exportLimiter];
+
+  app.get("/api/exports/ux-telemetry.csv", { preHandler: uxTelemetryRoles }, async (req, reply) => {
+    const parsed = UxTelemetryQuerySchema.safeParse(req.query);
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
+    const { days, role } = parsed.data;
+    const dashboard = await buildUxTelemetryDashboard(days, role);
+
+    const csv = buildCsvDocument(
+      [
+        "FeatureKey",
+        "FeatureLabel",
+        "ViewKey",
+        "SubTab",
+        "Visits",
+        "Interactions",
+        "UniqueSessions",
+        "UniqueUsers",
+        "MedianDwellMs",
+        "RageClicks",
+        "DeadClicks",
+        "UiErrors",
+        "SlowInteractions",
+        "SearchZeroResults",
+        "FlowAbandoned",
+        "OpenFeedbackCount",
+        "RawFrictionCount",
+        "FrictionScore",
+        "FrictionRatePct",
+        "UsabilityGrade",
+        "Recommendations",
+      ],
+      dashboard.features.map((f) => [
+        f.featureKey,
+        f.label,
+        f.viewKey,
+        f.subTab ?? "",
+        f.visits,
+        f.interactions,
+        f.uniqueSessions,
+        f.uniqueUsers,
+        f.medianDwellMs,
+        f.rageClicks,
+        f.deadClicks,
+        f.uiErrors,
+        f.slowInteractions,
+        f.searchZeroResults,
+        f.flowAbandoned,
+        f.openFeedbackCount,
+        f.rawFrictionCount,
+        f.frictionScore,
+        f.frictionRatePct.toFixed(1),
+        f.usabilityGrade,
+        f.recommendations.join(" | "),
+      ])
+    );
+
+    reply.header("Content-Type", "text/csv; charset=utf-8");
+    reply.header("X-Row-Count", String(dashboard.features.length));
+    reply.header("X-Total-Count", String(dashboard.features.length));
+    reply.header("X-Truncated", "false");
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-ux-telemetry-${new Date().toISOString().slice(0, 10)}.csv"`
+    );
+    return csv;
+  });
+
+  app.get("/api/exports/ux-telemetry.json", { preHandler: uxTelemetryRoles }, async (req, reply) => {
+    const parsed = UxTelemetryQuerySchema.safeParse(req.query);
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
+    const { days, role } = parsed.data;
+    const dashboard = await buildUxTelemetryDashboard(days, role);
+
+    reply.header("Content-Type", "application/json; charset=utf-8");
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-ux-telemetry-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    return {
+      exportedAt: new Date().toISOString(),
+      ...dashboard,
+    };
+  });
+
+  // 4c. Accounts Payable (AP) 3-Way Match & Payment Approval Register CSV
+  app.get("/api/exports/ap-invoices.csv", { preHandler: financeRoles }, async (req, reply) => {
+    const q = req.query as { from?: string; to?: string; paymentStatus?: string };
+    const range = parseDateRangeBounds(q);
+    if (range.error) return reply.status(400).send({ error: range.error });
+    const conds: SQL[] = [];
+    if (range.fromDate) conds.push(gte(supplierInvoices.createdAt, range.fromDate));
+    if (range.toDate) conds.push(lte(supplierInvoices.createdAt, range.toDate));
+    if (q.paymentStatus && q.paymentStatus !== "all") {
+      const validStatuses = [
+        "blocked_discrepancy",
+        "pending_review",
+        "approved_for_payment",
+        "paid",
+        "disputed",
+        "rejected",
+      ];
+      if (!validStatuses.includes(q.paymentStatus)) {
+        return reply.status(400).send({ error: "Invalid paymentStatus parameter." });
+      }
+      conds.push(eq(supplierInvoices.paymentStatus, q.paymentStatus));
+    }
+    const whereClause = conds.length > 0 ? and(...conds) : undefined;
+    const limitRows = 2000;
+
+    const [rows, countRes] = await Promise.all([
+      db
+        .select({
+          invoiceNumber: supplierInvoices.invoiceNumber,
+          supplierName: suppliers.name,
+          poNumber: purchaseOrders.poNumber,
+          invoiceDate: supplierInvoices.invoiceDate,
+          dueDate: supplierInvoices.dueDate,
+          totalBilledCents: supplierInvoices.totalBilledCents,
+          creditNoteCents: supplierInvoices.creditNoteCents,
+          approvedPayableCents: supplierInvoices.approvedPayableCents,
+          matchStatus: supplierInvoices.matchStatus,
+          paymentStatus: supplierInvoices.paymentStatus,
+          discrepancyCount: supplierInvoices.discrepancyCount,
+          discrepancyExposureCents: supplierInvoices.discrepancyExposureCents,
+          enteredBy: supplierInvoices.enteredBy,
+          approvedBy: supplierInvoices.approvedBy,
+          approvedAt: supplierInvoices.approvedAt,
+          paidBy: supplierInvoices.paidBy,
+          paidAt: supplierInvoices.paidAt,
+          paymentReference: supplierInvoices.paymentReference,
+          createdAt: supplierInvoices.createdAt,
+        })
+        .from(supplierInvoices)
+        .innerJoin(suppliers, eq(supplierInvoices.supplierId, suppliers.id))
+        .leftJoin(purchaseOrders, eq(supplierInvoices.poId, purchaseOrders.id))
+        .where(whereClause)
+        .orderBy(desc(supplierInvoices.createdAt))
+        .limit(limitRows),
+      db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(supplierInvoices)
+        .where(whereClause),
+    ]);
+    const totalCount = Number(countRes[0]?.total ?? rows.length);
+
+    const toUsd = (c: number) => (c / 100).toFixed(2);
+    const csv = buildCsvDocument(
+      [
+        "InvoiceNumber",
+        "Supplier",
+        "PONumber",
+        "InvoiceDate",
+        "DueDate",
+        "TotalBilledUSD",
+        "CreditNoteUSD",
+        "ApprovedPayableUSD",
+        "MatchStatus",
+        "PaymentStatus",
+        "DiscrepancyCount",
+        "DiscrepancyExposureUSD",
+        "EnteredBy",
+        "ApprovedBy",
+        "ApprovedAt",
+        "PaidBy",
+        "PaidAt",
+        "PaymentReference",
+        "CreatedAt",
+      ],
+      rows.map((r) => [
+        r.invoiceNumber,
+        r.supplierName,
+        r.poNumber ?? "",
+        String(r.invoiceDate),
+        r.dueDate ? String(r.dueDate) : "",
+        toUsd(r.totalBilledCents),
+        toUsd(r.creditNoteCents),
+        toUsd(r.approvedPayableCents),
+        r.matchStatus,
+        r.paymentStatus,
+        r.discrepancyCount,
+        toUsd(r.discrepancyExposureCents),
+        r.enteredBy,
+        r.approvedBy ?? "",
+        r.approvedAt ? new Date(r.approvedAt).toISOString() : "",
+        r.paidBy ?? "",
+        r.paidAt ? new Date(r.paidAt).toISOString() : "",
+        r.paymentReference ?? "",
+        new Date(r.createdAt).toISOString(),
+      ])
+    );
+
+    reply.header("Content-Type", "text/csv; charset=utf-8");
+    reply.header("X-Row-Count", String(rows.length));
+    reply.header("X-Total-Count", String(totalCount));
+    reply.header("X-Truncated", String(totalCount > rows.length));
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-ap-invoices-${new Date().toISOString().slice(0, 10)}.csv"`
+    );
+    return csv;
+  });
+
+  // 4d. Tamper-Evident POS Fiscal Hash Chain Register CSV
+  app.get("/api/exports/fiscal-journal.csv", { preHandler: financeRoles }, async (req, reply) => {
+    const q = req.query as { from?: string; to?: string; registerCode?: string };
+    const range = parseDateRangeBounds(q);
+    if (range.error) return reply.status(400).send({ error: range.error });
+    const conds: SQL[] = [];
+    if (range.fromDate) conds.push(gte(fiscalJournalEntries.soldAt, range.fromDate));
+    if (range.toDate) conds.push(lte(fiscalJournalEntries.soldAt, range.toDate));
+    const reg = q.registerCode?.trim();
+    if (reg && reg !== "all") conds.push(eq(fiscalJournalEntries.registerCode, reg));
+    const whereClause = conds.length > 0 ? and(...conds) : undefined;
+    const limitRows = 5000;
+
+    const [rows, countRes] = await Promise.all([
+      db
+        .select()
+        .from(fiscalJournalEntries)
+        .where(whereClause)
+        .orderBy(asc(fiscalJournalEntries.registerCode), asc(fiscalJournalEntries.fiscalSeq))
+        .limit(limitRows),
+      db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(fiscalJournalEntries)
+        .where(whereClause),
+    ]);
+    const totalCount = Number(countRes[0]?.total ?? rows.length);
+
+    const toUsd = (c: number) => (c / 100).toFixed(2);
+    const csv = buildCsvDocument(
+      [
+        "RegisterCode",
+        "FiscalSeq",
+        "ReceiptNo",
+        "Kind",
+        "SaleId",
+        "OriginalSaleId",
+        "SubtotalUSD",
+        "DiscountUSD",
+        "TaxUSD",
+        "TotalUSD",
+        "SoldAt",
+        "StoreTaxId",
+        "PrevEntryHash",
+        "EntryHash",
+        "FiscalSignature",
+        "CreatedAt",
+      ],
+      rows.map((r) => [
+        r.registerCode,
+        r.fiscalSeq,
+        r.receiptNo,
+        r.kind,
+        r.saleId,
+        r.originalSaleId ?? "",
+        toUsd(r.subtotalCents),
+        toUsd(r.discountCents),
+        toUsd(r.taxCents),
+        toUsd(r.totalCents),
+        new Date(r.soldAt).toISOString(),
+        r.storeTaxId,
+        r.prevEntryHash,
+        r.entryHash,
+        r.fiscalSignature,
+        new Date(r.createdAt).toISOString(),
+      ])
+    );
+
+    reply.header("Content-Type", "text/csv; charset=utf-8");
+    reply.header("X-Row-Count", String(rows.length));
+    reply.header("X-Total-Count", String(totalCount));
+    reply.header("X-Truncated", String(totalCount > rows.length));
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-fiscal-journal-${new Date().toISOString().slice(0, 10)}.csv"`
+    );
+    return csv;
+  });
+
+  // 4e. Tamper-Evident POS Fiscal Hash Chain Register JSON (with verification report)
+  app.get("/api/exports/fiscal-journal.json", { preHandler: financeRoles }, async (req, reply) => {
+    const q = req.query as { from?: string; to?: string; registerCode?: string };
+    const range = parseDateRangeBounds(q);
+    if (range.error) return reply.status(400).send({ error: range.error });
+    const conds: SQL[] = [];
+    if (range.fromDate) conds.push(gte(fiscalJournalEntries.soldAt, range.fromDate));
+    if (range.toDate) conds.push(lte(fiscalJournalEntries.soldAt, range.toDate));
+    const reg = q.registerCode?.trim();
+    const scopedRegister = reg && reg !== "all" ? reg : undefined;
+    if (scopedRegister) conds.push(eq(fiscalJournalEntries.registerCode, scopedRegister));
+    const whereClause = conds.length > 0 ? and(...conds) : undefined;
+
+    const [rows, verification] = await Promise.all([
+      db
+        .select()
+        .from(fiscalJournalEntries)
+        .where(whereClause)
+        .orderBy(asc(fiscalJournalEntries.registerCode), asc(fiscalJournalEntries.fiscalSeq))
+        .limit(5000),
+      verifyRegisterFiscalChains(scopedRegister),
+    ]);
+
+    reply.header("Content-Type", "application/json; charset=utf-8");
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-fiscal-journal-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    return {
+      exportedAt: new Date().toISOString(),
+      registerFilter: scopedRegister ?? "all",
+      verification,
+      count: rows.length,
+      entries: rows.map((r) => ({
+        id: r.id,
+        registerCode: r.registerCode,
+        fiscalSeq: r.fiscalSeq,
+        saleId: r.saleId,
+        receiptNo: r.receiptNo,
+        kind: r.kind,
+        originalSaleId: r.originalSaleId ?? null,
+        subtotalCents: r.subtotalCents,
+        discountCents: r.discountCents,
+        taxCents: r.taxCents,
+        totalCents: r.totalCents,
+        soldAt: new Date(r.soldAt).toISOString(),
+        storeTaxId: r.storeTaxId,
+        prevEntryHash: r.prevEntryHash,
+        entryHash: r.entryHash,
+        fiscalSignature: r.fiscalSignature,
+        createdAt: new Date(r.createdAt).toISOString(),
+      })),
+    };
+  });
+
+  // 4f. Stored-Value Gift Cards & Store Credit Deferred Liability CSV
+  app.get(
+    "/api/exports/stored-value-liability.csv",
+    { preHandler: financeRoles },
+    async (req, reply) => {
+      const q = req.query as { from?: string; to?: string; status?: string; accountType?: string };
+      const range = parseDateRangeBounds(q);
+      if (range.error) return reply.status(400).send({ error: range.error });
+      const conds: SQL[] = [];
+      if (range.fromDate) conds.push(gte(storedValueAccounts.createdAt, range.fromDate));
+      if (range.toDate) conds.push(lte(storedValueAccounts.createdAt, range.toDate));
+      if (q.status && q.status !== "all") {
+        if (!["active", "depleted", "frozen", "expired"].includes(q.status)) {
+          return reply.status(400).send({ error: "Invalid stored-value status parameter." });
+        }
+        conds.push(eq(storedValueAccounts.status, q.status));
+      }
+      if (q.accountType && q.accountType !== "all") {
+        if (!["gift_card", "store_credit", "paper_voucher"].includes(q.accountType)) {
+          return reply.status(400).send({ error: "Invalid stored-value accountType parameter." });
+        }
+        conds.push(eq(storedValueAccounts.accountType, q.accountType));
+      }
+      const whereClause = conds.length > 0 ? and(...conds) : undefined;
+      const limitRows = 5000;
+
+      const [rows, countRes] = await Promise.all([
+        db
+          .select({
+            account: storedValueAccounts,
+            customerName: customers.fullName,
+          })
+          .from(storedValueAccounts)
+          .leftJoin(customers, eq(storedValueAccounts.customerId, customers.id))
+          .where(whereClause)
+          .orderBy(desc(storedValueAccounts.createdAt))
+          .limit(limitRows),
+        db
+          .select({ total: sql<number>`count(*)::int` })
+          .from(storedValueAccounts)
+          .where(whereClause),
+      ]);
+      const totalCount = Number(countRes[0]?.total ?? rows.length);
+
+      const toUsd = (c: number) => (c / 100).toFixed(2);
+      const csv = buildCsvDocument(
+        [
+          "MaskedCode",
+          "AccountType",
+          "Status",
+          "Currency",
+          "InitialBalanceUSD",
+          "CurrentBalanceUSD",
+          "Customer",
+          "IssuedBy",
+          "ExpiresAt",
+          "Note",
+          "CreatedAt",
+        ],
+        rows.map((r) => [
+          maskStoredValueCode(r.account.codeLast4),
+          r.account.accountType,
+          r.account.status,
+          r.account.currencyCode,
+          toUsd(r.account.initialBalanceCents),
+          toUsd(r.account.currentBalanceCents),
+          r.customerName ?? "",
+          r.account.issuedBy,
+          r.account.expiresAt ? new Date(r.account.expiresAt).toISOString() : "",
+          r.account.note ?? "",
+          new Date(r.account.createdAt).toISOString(),
+        ])
+      );
+
+      reply.header("Content-Type", "text/csv; charset=utf-8");
+      reply.header("X-Row-Count", String(rows.length));
+      reply.header("X-Total-Count", String(totalCount));
+      reply.header("X-Truncated", String(totalCount > rows.length));
+      reply.header(
+        "Content-Disposition",
+        `attachment; filename="supermarket-os-stored-value-liability-${new Date().toISOString().slice(0, 10)}.csv"`
+      );
+      return csv;
+    }
+  );
+
+  // 4g. Multi-Location Stock Transfers & In-Transit Shrink Register CSV
+  app.get("/api/exports/stock-transfers.csv", { preHandler: financeRoles }, async (req, reply) => {
+    const q = req.query as { from?: string; to?: string; status?: string };
+    const range = parseDateRangeBounds(q);
+    if (range.error) return reply.status(400).send({ error: range.error });
+    const conds: SQL[] = [];
+    if (range.fromDate) conds.push(gte(stockTransfers.createdAt, range.fromDate));
+    if (range.toDate) conds.push(lte(stockTransfers.createdAt, range.toDate));
+    if (q.status && q.status !== "all") {
+      if (
+        !["draft", "dispatched", "partially_received", "discrepancy_hold", "closed", "cancelled"].includes(
+          q.status
+        )
+      ) {
+        return reply.status(400).send({ error: "Invalid transfer status parameter." });
+      }
+      conds.push(eq(stockTransfers.status, q.status));
+    }
+    const whereClause = conds.length > 0 ? and(...conds) : undefined;
+    const limitRows = 2000;
+
+    const [rows, countRes, locs] = await Promise.all([
+      db
+        .select()
+        .from(stockTransfers)
+        .where(whereClause)
+        .orderBy(desc(stockTransfers.createdAt))
+        .limit(limitRows),
+      db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(stockTransfers)
+        .where(whereClause),
+      db.select({ id: inventoryLocations.id, code: inventoryLocations.code }).from(inventoryLocations),
+    ]);
+    const totalCount = Number(countRes[0]?.total ?? rows.length);
+    const locMap = new Map(locs.map((l) => [l.id, l.code]));
+
+    const toUsd = (c: number) => (c / 100).toFixed(2);
+    const csv = buildCsvDocument(
+      [
+        "TransferNumber",
+        "SourceLocation",
+        "DestinationLocation",
+        "Status",
+        "DiscrepancyCount",
+        "ShrinkExposureUSD",
+        "CreatedBy",
+        "DispatchedBy",
+        "DispatchedAt",
+        "ReceivedBy",
+        "ReceivedAt",
+        "ClosedBy",
+        "ClosedAt",
+        "CreatedAt",
+      ],
+      rows.map((r) => [
+        r.transferNumber,
+        locMap.get(r.sourceLocationId) ?? r.sourceLocationId,
+        locMap.get(r.destinationLocationId) ?? r.destinationLocationId,
+        r.status,
+        r.discrepancyCount,
+        toUsd(r.shrinkExposureCents),
+        r.createdBy,
+        r.dispatchedBy ?? "",
+        r.dispatchedAt ? new Date(r.dispatchedAt).toISOString() : "",
+        r.receivedBy ?? "",
+        r.receivedAt ? new Date(r.receivedAt).toISOString() : "",
+        r.closedBy ?? "",
+        r.closedAt ? new Date(r.closedAt).toISOString() : "",
+        new Date(r.createdAt).toISOString(),
+      ])
+    );
+
+    reply.header("Content-Type", "text/csv; charset=utf-8");
+    reply.header("X-Row-Count", String(rows.length));
+    reply.header("X-Total-Count", String(totalCount));
+    reply.header("X-Truncated", String(totalCount > rows.length));
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-stock-transfers-${new Date().toISOString().slice(0, 10)}.csv"`
+    );
+    return csv;
+  });
+
+  // 8b. Low-Stock Auto-Alert Queue & Reorder Exposure CSV
+  app.get("/api/exports/low-stock-alerts.csv", { preHandler: financeRoles }, async (req, reply) => {
+    const q = req.query as { from?: string; to?: string; status?: string; severity?: string };
+    const range = parseDateRangeBounds(q);
+    if (range.error) return reply.status(400).send({ error: range.error });
+
+    const conds: SQL[] = [];
+    if (range.fromDate) conds.push(gte(lowStockAlerts.updatedAt, range.fromDate));
+    if (range.toDate) conds.push(lte(lowStockAlerts.updatedAt, range.toDate));
+    if (q.status && q.status !== "all") {
+      if (q.status === "active") {
+        conds.push(
+          sql`${lowStockAlerts.status} IN ('open', 'acknowledged', 'po_created')`
+        );
+      } else {
+        conds.push(eq(lowStockAlerts.status, q.status));
+      }
+    }
+    if (q.severity) conds.push(eq(lowStockAlerts.severity, q.severity));
+    const whereClause = conds.length > 0 ? and(...conds) : undefined;
+
+    const [{ totalCount }] = await db
+      .select({ totalCount: sql<number>`count(*)::int` })
+      .from(lowStockAlerts)
+      .where(whereClause);
+
+    const rows = await db
+      .select({
+        sku: products.sku,
+        productName: products.name,
+        supplierName: suppliers.name,
+        poNumber: purchaseOrders.poNumber,
+        severity: lowStockAlerts.severity,
+        status: lowStockAlerts.status,
+        currentStockUnits: lowStockAlerts.currentStockUnits,
+        reorderPointUnits: lowStockAlerts.reorderPointUnits,
+        suggestedOrderCases: lowStockAlerts.suggestedOrderCases,
+        estimatedOrderCostCents: lowStockAlerts.estimatedOrderCostCents,
+        triggerSource: lowStockAlerts.triggerSource,
+        triggerRef: lowStockAlerts.triggerRef,
+        acknowledgedBy: lowStockAlerts.acknowledgedBy,
+        resolvedAt: lowStockAlerts.resolvedAt,
+        updatedAt: lowStockAlerts.updatedAt,
+      })
+      .from(lowStockAlerts)
+      .innerJoin(products, eq(lowStockAlerts.productId, products.id))
+      .leftJoin(suppliers, eq(lowStockAlerts.supplierId, suppliers.id))
+      .leftJoin(purchaseOrders, eq(lowStockAlerts.linkedPoId, purchaseOrders.id))
+      .where(whereClause)
+      .orderBy(desc(lowStockAlerts.updatedAt))
+      .limit(5000);
+
+    const csv = buildCsvDocument(
+      [
+        "SKU",
+        "ProductName",
+        "Supplier",
+        "LinkedPONumber",
+        "Severity",
+        "Status",
+        "CurrentStockUnits",
+        "ReorderPointUnits",
+        "SuggestedOrderCases",
+        "EstimatedOrderCostUSD",
+        "TriggerSource",
+        "TriggerRef",
+        "AcknowledgedBy",
+        "ResolvedAt",
+        "UpdatedAt",
+      ],
+      rows.map((r) => [
+        r.sku,
+        r.productName,
+        r.supplierName ?? "",
+        r.poNumber ?? "",
+        r.severity,
+        r.status,
+        r.currentStockUnits,
+        r.reorderPointUnits,
+        r.suggestedOrderCases,
+        (Number(r.estimatedOrderCostCents ?? 0) / 100).toFixed(2),
+        r.triggerSource,
+        r.triggerRef ?? "",
+        r.acknowledgedBy ?? "",
+        r.resolvedAt ? new Date(r.resolvedAt).toISOString() : "",
+        new Date(r.updatedAt).toISOString(),
+      ])
+    );
+
+    reply.header("Content-Type", "text/csv; charset=utf-8");
+    reply.header("X-Row-Count", String(rows.length));
+    reply.header("X-Total-Count", String(totalCount));
+    reply.header("X-Truncated", String(totalCount > rows.length));
+    reply.header(
+      "Content-Disposition",
+      `attachment; filename="supermarket-os-low-stock-alerts-${new Date().toISOString().slice(0, 10)}.csv"`
+    );
+    return csv;
+  });
+
   // 4b. Department Counter Scale PLU Sync CSV (Hobart / Mettler-Toledo / Digi + EU 14 Allergens)
   app.get(
     "/api/exports/scale-plu.csv",
@@ -552,6 +1169,68 @@ export async function exportRoutes(app: FastifyInstance) {
         "/exports/supplier-variances.csv": { get: { summary: "3-way supplier variance register CSV", tags: ["Exports"] } },
         "/exports/shifts.csv": { get: { summary: "Z-Report shift closeout CSV", tags: ["Exports"] } },
         "/exports/audit-logs.csv": { get: { summary: "Immutable compliance audit log CSV", tags: ["Exports"] } },
+        "/exports/ap-invoices.csv": { get: { summary: "AP 3-way match & payment register CSV", tags: ["Exports", "AP"] } },
+        "/ap/invoices": {
+          get: { summary: "List supplier AP invoices with KPI summary", tags: ["AP"] },
+          post: { summary: "Enter supplier invoice & run 3-way PO/GRN match", tags: ["AP"] },
+        },
+        "/ap/invoices/{id}": { get: { summary: "Supplier AP invoice detail with 3-way match & discrepancies", tags: ["AP"] } },
+        "/ap/invoices/{id}/rematch": { post: { summary: "Re-evaluate AP invoice 3-way match against latest GRNs", tags: ["AP"] } },
+        "/ap/discrepancies/{id}/resolve": { patch: { summary: "Resolve, dispute, credit-note, or override AP discrepancy", tags: ["AP"] } },
+        "/ap/invoices/{id}/approve-payment": { post: { summary: "Finance hard-gated payment approval", tags: ["AP"] } },
+        "/ap/invoices/{id}/mark-paid": { post: { summary: "Mark approved AP invoice paid", tags: ["AP"] } },
+        "/ap/invoices/{id}/reject": { post: { summary: "Reject unpaid AP invoice", tags: ["AP"] } },
+        "/fiscal/journal": { get: { summary: "Query tamper-evident POS fiscal hash-chain journal", tags: ["Fiscal"] } },
+        "/fiscal/verify": { get: { summary: "Verify SHA-256 + HMAC fiscal hash-chain integrity", tags: ["Fiscal"] } },
+        "/stored-value/accounts": {
+          get: { summary: "List stored-value accounts and deferred liability summary", tags: ["StoredValue"] },
+          post: { summary: "Issue gift card, store credit, or paper voucher", tags: ["StoredValue"] },
+        },
+        "/stored-value/accounts/{id}/ledger": { get: { summary: "Stored-value account ledger entries", tags: ["StoredValue"] } },
+        "/stored-value/lookup": { post: { summary: "Lookup stored-value account balance by code", tags: ["StoredValue", "POS"] } },
+        "/stored-value/accounts/{id}/reload": { post: { summary: "Reload stored-value balance", tags: ["StoredValue"] } },
+        "/stored-value/accounts/{id}/status": { patch: { summary: "Freeze, unfreeze, or expire stored-value account", tags: ["StoredValue"] } },
+        "/locations": {
+          get: { summary: "List store inventory locations with stock summaries", tags: ["Inventory", "Transfers"] },
+          post: { summary: "Create new inventory location", tags: ["Inventory", "Transfers"] },
+        },
+        "/locations/restock-pulls": { get: { summary: "Backroom-to-sales-floor replenishment pull queue", tags: ["Inventory", "Transfers"] } },
+        "/locations/balances": { get: { summary: "Per-location product stock balances", tags: ["Inventory", "Transfers"] } },
+        "/transfers": {
+          get: { summary: "List inter-location stock transfers", tags: ["Transfers"] },
+          post: { summary: "Create draft inter-location stock transfer", tags: ["Transfers"] },
+        },
+        "/transfers/{id}": { get: { summary: "Stock transfer detail with lines and discrepancies", tags: ["Transfers"] } },
+        "/transfers/{id}/dispatch": { post: { summary: "Dispatch transfer and deduct source location stock", tags: ["Transfers"] } },
+        "/transfers/{id}/receive": { post: { summary: "Receive transfer and evaluate in-transit discrepancies", tags: ["Transfers"] } },
+        "/transfers/discrepancies/{id}/resolve": { patch: { summary: "Resolve in-transit transfer discrepancy", tags: ["Transfers"] } },
+        "/transfers/{id}/close": { post: { summary: "Close transfer after all discrepancies resolved", tags: ["Transfers"] } },
+        "/exports/fiscal-journal.csv": { get: { summary: "POS fiscal hash-chain register CSV", tags: ["Exports", "Fiscal"] } },
+        "/exports/fiscal-journal.json": { get: { summary: "POS fiscal hash-chain register JSON with verification", tags: ["Exports", "Fiscal"] } },
+        "/exports/stored-value-liability.csv": { get: { summary: "Stored-value deferred liability CSV", tags: ["Exports", "StoredValue"] } },
+        "/exports/stock-transfers.csv": { get: { summary: "Inter-location stock transfers & shrink CSV", tags: ["Exports", "Transfers"] } },
+        "/exports/low-stock-alerts.csv": { get: { summary: "Low-stock auto-alert queue & reorder exposure CSV", tags: ["Exports", "Alerts"] } },
+        "/integrations/pos/heartbeat": { post: { summary: "External POS connector heartbeat", tags: ["POS Connectors"] } },
+        "/integrations/pos/sales": { post: { summary: "Ingest single external POS sale, refund, or void event", tags: ["POS Connectors"] } },
+        "/integrations/pos/events/batch": { post: { summary: "Batch ingest external POS events", tags: ["POS Connectors"] } },
+        "/pos-connectors": { get: { summary: "List external POS connectors and sync health", tags: ["POS Connectors"] }, post: { summary: "Create external POS connector & mint API key", tags: ["POS Connectors"] } },
+        "/pos-connectors/{id}/rotate-key": { post: { summary: "Rotate external POS connector API key", tags: ["POS Connectors"] } },
+        "/pos-connectors/{id}/status": { patch: { summary: "Update external POS connector status", tags: ["POS Connectors"] } },
+        "/pos-connectors/{id}/test-sale": { post: { summary: "Simulate live external POS sale or refund event", tags: ["POS Connectors"] } },
+        "/pos-connectors/events/{eventId}/replay": { post: { summary: "Replay failed or dead-letter external POS sync event", tags: ["POS Connectors"] } },
+        "/inventory/low-stock-alerts": { get: { summary: "List low-stock auto-alerts grouped by supplier", tags: ["Inventory", "Alerts"] } },
+        "/inventory/products/{id}/reorder-threshold": { patch: { summary: "Configure product reorder point and target stock threshold", tags: ["Inventory", "Alerts"] } },
+        "/inventory/low-stock-alerts/{id}": { patch: { summary: "Acknowledge, snooze, or resolve low-stock alert", tags: ["Inventory", "Alerts"] } },
+        "/inventory/low-stock-alerts/create-pos": { post: { summary: "Create supplier-grouped approved POs from low-stock alerts", tags: ["Inventory", "Alerts"] } },
+        "/inventory/low-stock-alerts/scan": { post: { summary: "Scan active catalog for low-stock alerts", tags: ["Inventory", "Alerts"] } },
+        "/events/stock-stream": { get: { summary: "Live Server-Sent Events stream for stock and low-stock alerts", tags: ["Live Events"] } },
+        "/telemetry/events": {
+          post: { summary: "Ingest privacy-safe UX behavior and friction events batch", tags: ["UX Telemetry"] },
+          delete: { summary: "Purge aged UX telemetry events (owner-only)", tags: ["UX Telemetry", "Privacy"] },
+        },
+        "/telemetry/summary": { get: { summary: "Aggregated usability health, feature friction scores, hotspots & recommendations (owner-only)", tags: ["UX Telemetry"] } },
+        "/exports/ux-telemetry.csv": { get: { summary: "UX feature usability & friction leaderboard CSV (owner-only)", tags: ["Exports", "UX Telemetry"] } },
+        "/exports/ux-telemetry.json": { get: { summary: "UX telemetry dashboard JSON snapshot (owner-only)", tags: ["Exports", "UX Telemetry"] } },
         "/openapi.json": { get: { summary: "Machine-readable OpenAPI 3.1 contract specification", tags: ["SRE"] } },
       };
 

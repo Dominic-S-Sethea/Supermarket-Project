@@ -149,15 +149,21 @@ export async function deactivateClearancePromosIfExhaustedTx(
 
 /**
  * Lock and deplete active/clearance FEFO inventory_batches in ascending bestBeforeDate + id order.
+ * When `options.locationId` is provided, restricts depletion to batches at that location or unallocated (`locationId IS NULL`).
  */
 export async function depleteFefoBatchesTx(
   tx: DbOrTx,
   productId: string,
-  qtyToDeplete: number
+  qtyToDeplete: number,
+  options?: { locationId?: string | null }
 ): Promise<FefoAllocationResult> {
-  let remaining = Math.max(0, Math.round(qtyToDeplete));
+  let remaining = Number.isFinite(qtyToDeplete) ? Math.max(0, Math.round(qtyToDeplete)) : 0;
   const allocations: FefoAllocationResult["allocations"] = [];
   if (remaining === 0) return { allocations, unbatchedRemainder: 0 };
+
+  const locationFilter = options?.locationId
+    ? sql`(${inventoryBatches.locationId} = ${options.locationId} OR ${inventoryBatches.locationId} IS NULL)`
+    : undefined;
 
   const fefoBatches = await tx
     .select()
@@ -166,7 +172,8 @@ export async function depleteFefoBatchesTx(
       and(
         eq(inventoryBatches.productId, productId),
         gt(inventoryBatches.qtyRemaining, 0),
-        sql`${inventoryBatches.status} IN ('active', 'clearance')`
+        sql`${inventoryBatches.status} IN ('active', 'clearance')`,
+        ...(locationFilter ? [locationFilter] : [])
       )
     )
     .orderBy(asc(inventoryBatches.bestBeforeDate), asc(inventoryBatches.id))

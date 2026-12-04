@@ -40,14 +40,13 @@ export function sanitizeMetricsForExternalAi(
   metrics: Record<string, unknown>,
   redactPii = true
 ): Record<string, unknown> {
-  if (!redactPii) return metrics;
   const sanitized: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(metrics)) {
     const cleanKey = key.trim();
     if (typeof val === "string" && val.trim()) {
-      if (DIRECT_REDACT_PII_PATTERN.test(cleanKey)) {
+      if (redactPii && DIRECT_REDACT_PII_PATTERN.test(cleanKey)) {
         sanitized[key] = "[REDACTED]";
-      } else if (PSEUDONYMIZE_PII_PATTERN.test(cleanKey)) {
+      } else if (redactPii && PSEUDONYMIZE_PII_PATTERN.test(cleanKey)) {
         sanitized[key] = pseudonymizeIdentifier("Staff", val);
       } else {
         sanitized[key] = sanitizePromptData(val);

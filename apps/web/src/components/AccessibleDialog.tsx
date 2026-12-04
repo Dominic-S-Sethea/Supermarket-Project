@@ -1,5 +1,6 @@
 import { useEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { trackUxEvent } from "../lib/uxTracker";
 
 const FOCUSABLE_SELECTOR = [
   'a[href]:not([tabindex="-1"])',
@@ -10,13 +11,15 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(", ");
 
-interface DialogEntry {
+interface OverlayEntry {
   id: symbol;
   overlay: HTMLElement | null;
+  lockScroll: boolean;
 }
 
 let initialBodyOverflow = "";
-const dialogEntries: DialogEntry[] = [];
+let scrollLockCount = 0;
+const overlayEntries: OverlayEntry[] = [];
 
 interface BackgroundRestoreEntry {
   el: HTMLElement & { inert?: boolean };
@@ -25,6 +28,13 @@ interface BackgroundRestoreEntry {
 }
 
 const lockedBackgrounds = new Map<HTMLElement, BackgroundRestoreEntry>();
+
+function isManagedOverlayElement(el: HTMLElement): boolean {
+  return (
+    el.dataset.supermarketDialogOverlay === "true" ||
+    el.dataset.supermarketPopoverOverlay === "true"
+  );
+}
 
 function unlockAllBackgrounds() {
   for (const entry of lockedBackgrounds.values()) {
@@ -38,15 +48,15 @@ function unlockAllBackgrounds() {
   lockedBackgrounds.clear();
 }
 
-function syncStackedDialogInert() {
+function syncStackedOverlayInert() {
   if (typeof document === "undefined") return;
-  if (dialogEntries.length === 0) {
+  if (overlayEntries.length === 0) {
     unlockAllBackgrounds();
     return;
   }
   for (const child of Array.from(document.body.children)) {
     if (!(child instanceof HTMLElement)) continue;
-    if (child.dataset.supermarketDialogOverlay === "true") continue;
+    if (isManagedOverlayElement(child)) continue;
     if (!lockedBackgrounds.has(child)) {
       const target = child as HTMLElement & { inert?: boolean };
       lockedBackgrounds.set(child, {
@@ -58,8 +68,8 @@ function syncStackedDialogInert() {
       target.setAttribute("aria-hidden", "true");
     }
   }
-  const topIdx = dialogEntries.length - 1;
-  dialogEntries.forEach((entry, idx) => {
+  const topIdx = overlayEntries.length - 1;
+  overlayEntries.forEach((entry, idx) => {
     const overlay = entry.overlay as (HTMLElement & { inert?: boolean }) | null;
     if (!overlay) return;
     if (idx === topIdx) {
@@ -70,6 +80,41 @@ function syncStackedDialogInert() {
       overlay.setAttribute("aria-hidden", "true");
     }
   });
+}
+
+export function registerOverlayLock(
+  id: symbol,
+  overlay: HTMLElement | null,
+  options: { lockScroll?: boolean } = {},
+): void {
+  const lockScroll = Boolean(options.lockScroll);
+  if (lockScroll && typeof document !== "undefined" && document.body) {
+    if (scrollLockCount === 0) {
+      initialBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    scrollLockCount += 1;
+  }
+  overlayEntries.push({ id, overlay, lockScroll });
+  syncStackedOverlayInert();
+}
+
+export function unregisterOverlayLock(id: symbol): void {
+  const stackIdx = overlayEntries.findIndex((d) => d.id === id);
+  if (stackIdx >= 0) {
+    const [removed] = overlayEntries.splice(stackIdx, 1);
+    if (removed?.lockScroll && scrollLockCount > 0) {
+      scrollLockCount -= 1;
+      if (scrollLockCount === 0 && typeof document !== "undefined" && document.body) {
+        document.body.style.overflow = initialBodyOverflow;
+      }
+    }
+  }
+  syncStackedOverlayInert();
+}
+
+export function isTopOverlayLock(id: symbol): boolean {
+  return overlayEntries[overlayEntries.length - 1]?.id === id;
 }
 
 function isElementVisible(el: HTMLElement): boolean {
@@ -116,26 +161,42 @@ function AccessibleDialogSurface({
   const onCloseRef = useRef(onClose);
   const initialFocusRefLatest = useRef(initialFocusRef);
   const backdropMouseDownRef = useRef(false);
+  const openedAtRef = useRef<number | null>(null);
+  const labelledByRef = useRef(labelledBy);
+  const ariaLabelRef = useRef(ariaLabel);
   onCloseRef.current = onClose;
   initialFocusRefLatest.current = initialFocusRef;
+  labelledByRef.current = labelledBy;
+  ariaLabelRef.current = ariaLabel;
 
   useEffect(() => {
     if (!open) return;
 
+    openedAtRef.current = Date.now();
     const dialogId = Symbol("accessible-dialog");
     const overlayEl = overlayRef.current;
+
+    const emitAbandonIfElapsed = () => {
+      const openedAt = openedAtRef.current;
+      if (openedAt === null) return;
+      const elapsed = Date.now() - openedAt;
+      if (elapsed < 1500) return;
+      const targetId = labelledByRef.current || "dialog";
+      const targetLabel = ariaLabelRef.current || labelledByRef.current || "Dialog";
+      trackUxEvent({
+        eventType: "flow_abandoned",
+        targetId,
+        targetLabel,
+        durationMs: Math.min(3_600_000, elapsed),
+      });
+    };
 
     const previouslyFocused =
       typeof document !== "undefined" && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
 
-    if (dialogEntries.length === 0) {
-      initialBodyOverflow = document.body.style.overflow;
-      document.body.style.overflow = "hidden";
-    }
-    dialogEntries.push({ id: dialogId, overlay: overlayEl });
-    syncStackedDialogInert();
+    registerOverlayLock(dialogId, overlayEl, { lockScroll: true });
 
     const focusTimer = window.setTimeout(() => {
       const container = surfaceRef.current;
@@ -160,10 +221,11 @@ function AccessibleDialogSurface({
     }, 0);
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (dialogEntries[dialogEntries.length - 1]?.id !== dialogId) return;
+      if (!isTopOverlayLock(dialogId)) return;
 
       if (e.key === "Escape") {
         e.stopPropagation();
+        emitAbandonIfElapsed();
         onCloseRef.current();
         return;
       }
@@ -199,6 +261,7 @@ function AccessibleDialogSurface({
     const handleOverlayClick = (e: MouseEvent) => {
       if (e.target === backdropRef.current && backdropMouseDownRef.current) {
         backdropMouseDownRef.current = false;
+        emitAbandonIfElapsed();
         onCloseRef.current();
       } else {
         backdropMouseDownRef.current = false;
@@ -210,17 +273,12 @@ function AccessibleDialogSurface({
     document.addEventListener("keydown", handleKeyDown);
 
     return () => {
+      openedAtRef.current = null;
       window.clearTimeout(focusTimer);
       overlayEl?.removeEventListener("mousedown", handleOverlayMouseDown);
       overlayEl?.removeEventListener("click", handleOverlayClick);
       document.removeEventListener("keydown", handleKeyDown);
-      const stackIdx = dialogEntries.findIndex((d) => d.id === dialogId);
-      if (stackIdx >= 0) dialogEntries.splice(stackIdx, 1);
-
-      if (dialogEntries.length === 0) {
-        document.body.style.overflow = initialBodyOverflow;
-      }
-      syncStackedDialogInert();
+      unregisterOverlayLock(dialogId);
       if (previouslyFocused && typeof previouslyFocused.focus === "function" && previouslyFocused.isConnected) {
         previouslyFocused.focus();
       }

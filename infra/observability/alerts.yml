@@ -71,10 +71,19 @@ groups:
           description: "The latest Python analytics run failed one or more data quality contracts."
 
       - alert: SupermarketOsHighActiveSseStreams
-        expr: supermarket_sse_active_streams > 25
+        expr: supermarket_sse_active_streams{stream="ai_copilot"} > 25
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "High number of concurrent AI Copilot SSE streams"
-          description: "More than 25 concurrent SSE streams have remained open for 5+ minutes."
+          description: "More than 25 concurrent AI Copilot SSE streams have remained open for 5+ minutes."
+
+      - alert: SupermarketOsHighStockSseStreams
+        expr: supermarket_sse_active_streams{stream="stock_events"} > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High number of concurrent live stock-event SSE streams"
+          description: "More than 80 concurrent stock-event SSE streams have remained open for 5+ minutes (cap 100)."

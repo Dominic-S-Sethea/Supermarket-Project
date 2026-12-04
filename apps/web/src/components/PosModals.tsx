@@ -34,6 +34,19 @@ export interface RecentSalePayment {
   fxRateUsed?: number | null;
 }
 
+export interface IssuedStoreCreditReceipt {
+  accountId: string;
+  maskedCode: string;
+  issuedCode: string;
+  amountCents: number;
+}
+
+export interface ReversalFiscalReceipt {
+  receiptNo: string;
+  fiscalSeq?: number | null;
+  fiscalSignatureShort?: string | null;
+}
+
 export interface RecentSaleRow {
   id: string;
   registerCode: string;
@@ -45,6 +58,8 @@ export interface RecentSaleRow {
   totalCents: number;
   soldAt: string;
   alreadyVoided: boolean;
+  fiscalSeq?: number | null;
+  fiscalSignatureShort?: string | null;
   lines: RecentSaleLine[];
   payments: RecentSalePayment[];
 }
@@ -58,9 +73,9 @@ export interface ActiveShiftInfo {
 
 export interface ZReportSummary {
   zReportNo: string;
-  expectedCashCents: number;
+  expectedCashCents?: number | null;
   blindCountedCashCents: number;
-  varianceCents: number;
+  varianceCents?: number | null;
 }
 
 export function AgeVerificationModal({
@@ -192,6 +207,8 @@ export function RecentReceiptsModal({
   recentSales,
   recentError,
   busyReceiptId,
+  issuedStoreCredits = [],
+  lastReversalFiscal = null,
   onVoidOrRefund,
   onClose,
 }: {
@@ -201,22 +218,31 @@ export function RecentReceiptsModal({
   recentSales: RecentSaleRow[];
   recentError: string | null;
   busyReceiptId: string | null;
-  onVoidOrRefund: (sale: RecentSaleRow, kind: "void" | "refund") => void;
+  issuedStoreCredits?: IssuedStoreCreditReceipt[];
+  lastReversalFiscal?: ReversalFiscalReceipt | null;
+  onVoidOrRefund: (
+    sale: RecentSaleRow,
+    kind: "void" | "refund",
+    options?: { refundAsStoreCredit?: boolean }
+  ) => void;
   onClose: () => void;
 }) {
   const [pendingReversal, setPendingReversal] = useState<{
     sale: RecentSaleRow;
     kind: "void" | "refund";
   } | null>(null);
+  const [refundAsStoreCredit, setRefundAsStoreCredit] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setPendingReversal(null);
+      setRefundAsStoreCredit(false);
     }
   }, [open]);
 
   useEffect(() => {
     setPendingReversal(null);
+    setRefundAsStoreCredit(false);
   }, [recentSales]);
 
   return (
@@ -246,6 +272,42 @@ export function RecentReceiptsModal({
           {recentError}
         </div>
       )}
+      {lastReversalFiscal && (
+        <div
+          id="recent-reversal-fiscal-banner"
+          className="banner banner-green"
+          role="status"
+          style={{ flexWrap: "wrap" }}
+        >
+          <span>
+            Fiscal Journal Sealed:{" "}
+            <strong className="mono">{lastReversalFiscal.receiptNo}</strong> ·{" "}
+            <span className="mono">
+              Seq #{lastReversalFiscal.fiscalSeq ?? "—"} ·{" "}
+              {lastReversalFiscal.fiscalSignatureShort ?? "—"}
+            </span>
+          </span>
+        </div>
+      )}
+      {issuedStoreCredits.length > 0 && (
+        <div
+          id="recent-issued-store-credits-banner"
+          className="banner banner-green"
+          role="status"
+          style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}
+        >
+          <strong>Store Credit Refund Issued (Print / Hand Code to Customer Once):</strong>
+          {issuedStoreCredits.map((credit) => (
+            <div key={credit.accountId} style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+              <span className="mono" style={{ fontWeight: 700, fontSize: 15 }}>
+                {credit.issuedCode}
+              </span>
+              <span className="tag tag-neutral mono">{credit.maskedCode}</span>
+              <span className="mono">{formatMoney(credit.amountCents)}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {pendingReversal && (
         <div
           id="receipt-reversal-confirm-banner"
@@ -253,12 +315,28 @@ export function RecentReceiptsModal({
           role="alert"
           style={{ flexWrap: "wrap" }}
         >
-          <span>
-            <strong>Confirm {pendingReversal.kind === "void" ? "VOID" : "REFUND"}:</strong>{" "}
-            Receipt <span className="mono">{pendingReversal.sale.receiptNo}</span> (
-            <span className="mono">{formatMoney(pendingReversal.sale.totalCents)}</span>) will post an
-            irreversible ledger reversal and restock items.
-          </span>
+          <div style={{ display: "grid", gap: 6 }}>
+            <span>
+              <strong>Confirm {pendingReversal.kind === "void" ? "VOID" : "REFUND"}:</strong>{" "}
+              Receipt <span className="mono">{pendingReversal.sale.receiptNo}</span> (
+              <span className="mono">{formatMoney(pendingReversal.sale.totalCents)}</span>) will post an
+              irreversible ledger reversal and restock items.
+            </span>
+            {pendingReversal.kind === "refund" && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <input
+                  id="refund-as-store-credit-checkbox"
+                  type="checkbox"
+                  checked={refundAsStoreCredit}
+                  disabled={busyReceiptId !== null}
+                  onChange={(e) => setRefundAsStoreCredit(e.target.checked)}
+                />
+                <label htmlFor="refund-as-store-credit-checkbox" style={{ fontWeight: 600 }}>
+                  Issue Refund as Store Credit Card
+                </label>
+              </div>
+            )}
+          </div>
           <div style={{ display: "inline-flex", gap: 8 }}>
             <button
               id="confirm-receipt-reversal-btn"
@@ -267,8 +345,16 @@ export function RecentReceiptsModal({
               disabled={busyReceiptId !== null}
               onClick={() => {
                 const target = pendingReversal;
+                const asStoreCredit = target.kind === "refund" && refundAsStoreCredit;
                 setPendingReversal(null);
-                onVoidOrRefund(target.sale, target.kind);
+                setRefundAsStoreCredit(false);
+                if (asStoreCredit) {
+                  onVoidOrRefund(target.sale, target.kind, {
+                    refundAsStoreCredit: true,
+                  });
+                } else {
+                  onVoidOrRefund(target.sale, target.kind);
+                }
               }}
             >
               {pendingReversal.kind === "void" ? "Confirm Void" : "Confirm Refund"}
@@ -277,7 +363,10 @@ export function RecentReceiptsModal({
               type="button"
               className="btn btn-sm"
               disabled={busyReceiptId !== null}
-              onClick={() => setPendingReversal(null)}
+              onClick={() => {
+                setPendingReversal(null);
+                setRefundAsStoreCredit(false);
+              }}
             >
               Cancel
             </button>
@@ -311,7 +400,12 @@ export function RecentReceiptsModal({
               recentSales.map((s) => (
                 <tr key={s.id}>
                   <td className="mono" style={{ fontWeight: 600 }}>
-                    {s.receiptNo}
+                    <div>{s.receiptNo}</div>
+                    {(s.fiscalSeq != null || s.fiscalSignatureShort) && (
+                      <div style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-secondary)" }}>
+                        Fiscal #{s.fiscalSeq ?? "—"} · {s.fiscalSignatureShort ?? "pending"}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <span
@@ -461,25 +555,30 @@ export function ShiftCloseModal({
         />
       </div>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-        <button
+        <ConfirmActionButton
           id="submit-blind-close-btn"
-          type="button"
+          label={closingShift ? "Closing Shift..." : "Submit Blind Count & Generate Z-Report"}
+          confirmLabel="Confirm Close Shift"
           className="btn btn-primary"
+          confirmClassName="btn btn-danger"
           disabled={closingShift || !activeShift || !blindValid}
-          onClick={onSubmit}
-        >
-          {closingShift ? "Closing Shift..." : "Submit Blind Count & Generate Z-Report"}
-        </button>
+          onConfirm={onSubmit}
+        />
         <button type="button" className="btn" onClick={onClose}>
           Close
         </button>
       </div>
       {zReportResult && (
         <div className="thermal-paper">
-          {`Z-REPORT: ${zReportResult.zReportNo}
+          {typeof zReportResult.expectedCashCents === "number" &&
+          typeof zReportResult.varianceCents === "number"
+            ? `Z-REPORT: ${zReportResult.zReportNo}
 Expected Cash:  ${formatMoney(zReportResult.expectedCashCents)}
 Blind Counted:  ${formatMoney(zReportResult.blindCountedCashCents)}
-Variance:       ${formatMoney(zReportResult.varianceCents)}`}
+Variance:       ${formatMoney(zReportResult.varianceCents)}`
+            : `Z-REPORT: ${zReportResult.zReportNo}
+Blind Counted:  ${formatMoney(zReportResult.blindCountedCashCents)}
+Blind count submitted for manager verification.`}
         </div>
       )}
     </ModalDialog>

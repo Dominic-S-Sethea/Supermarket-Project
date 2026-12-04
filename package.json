@@ -4,9 +4,10 @@
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev:api": "pnpm --filter @supermarket/api dev",
+    "dev:mcp": "pnpm --filter @supermarket/mcp-server dev",
     "dev:web": "pnpm --filter @supermarket/web dev",
     "build": "pnpm --filter @supermarket/shared build && pnpm -r --if-present build",
-    "lint": "oxlint --deny-warnings -c .oxlintrc.json packages/shared/src apps/api/src apps/web/src",
+    "lint": "oxlint --deny-warnings -c .oxlintrc.json packages/shared/src apps/api/src apps/mcp-server/src apps/web/src",
     "test": "pnpm --filter @supermarket/shared build && pnpm -r --if-present test",
     "test:coverage": "pnpm --filter @supermarket/shared build && pnpm -r --if-present test:coverage",
     "test:e2e": "playwright test",

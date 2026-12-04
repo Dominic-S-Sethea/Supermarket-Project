@@ -1,0 +1,609 @@
+/* ============================================================================
+   SupermarketOS <-> PM Design Engine Token Bridge + Adaptive POS Clarity Mode
+   Pure CSS bridge (zero Tailwind) imported after PM styles and index.css.
+   Scoped to html[data-pm-theme] so unwrapped unit harnesses remain unaffected.
+   ============================================================================ */
+
+html[data-pm-theme] {
+  /* Core Surfaces & Canvas */
+  --bg-canvas: var(--pm-canvas);
+  --bg-surface: var(--pm-surface-color, var(--pm-glass-strong));
+  --bg-subtle: color-mix(in srgb, var(--pm-surface-sub-color, var(--pm-glass)) 78%, var(--pm-canvas) 22%);
+  --bg-inset: color-mix(in srgb, var(--pm-canvas) 62%, var(--pm-surface-color, var(--pm-glass-strong)) 38%);
+  --bg-hover: color-mix(in srgb, var(--pm-text) 7%, var(--bg-surface));
+  --bg-backdrop: rgba(2, 6, 16, 0.64);
+  --bg-primary-badge: var(--pm-primary-badge-bg, var(--accent-primary));
+
+  /* Sidebar Chrome */
+  --bg-sidebar: var(--pm-rail-color, var(--pm-rail));
+  --bg-sidebar-hover: color-mix(in srgb, var(--pm-text) 8%, transparent);
+  --bg-sidebar-active: var(--pm-nav-active-bg, var(--pm-accent-soft));
+  --bg-sidebar-active-border: color-mix(in srgb, var(--pm-solid-accent, var(--pm-accent)) 45%, var(--pm-border));
+  --bg-sidebar-badge: rgba(255, 255, 255, 0.08);
+  --bg-sidebar-btn: color-mix(in srgb, var(--pm-text) 6%, var(--bg-sidebar));
+  --bg-theme-chip-active: color-mix(in srgb, var(--pm-solid-accent, var(--pm-accent)) 22%, var(--bg-sidebar));
+  --ink-sidebar: var(--pm-text-secondary);
+  --ink-sidebar-active: var(--pm-nav-active-color, var(--pm-accent-text-safe, var(--pm-accent-text)));
+  --ink-sidebar-badge: var(--pm-text);
+  --ink-sidebar-btn: var(--pm-text);
+  --ink-sidebar-hover: var(--pm-text);
+  --ink-sidebar-muted: var(--pm-text-muted);
+  --ink-sidebar-strong: var(--pm-text);
+  --ink-theme-chip-active: var(--pm-text);
+  --sidebar-btn-border: var(--pm-border);
+  --sidebar-divider: var(--pm-border);
+
+  /* Borders & Focus */
+  --border-hairline: var(--pm-border);
+  --border-strong: var(--pm-border-strong);
+  --border-input: color-mix(in srgb, var(--pm-text-muted) 68%, var(--pm-canvas) 32%);
+  --pm-input-bg: rgba(6, 10, 18, 0.42);
+  --focus-ring: var(--pm-focus-ring-safe, var(--pm-focus-color, var(--pm-accent-text)));
+  --ring-primary: color-mix(in srgb, var(--focus-ring) 30%, transparent);
+
+  /* Ink & Typography */
+  --ink-primary: var(--pm-text);
+  --ink-secondary: var(--pm-text-secondary);
+  --ink-muted: var(--pm-text-muted);
+  --ink-inverse: var(--pm-canvas);
+  --ink-on-accent: var(--pm-solid-accent-ink, var(--pm-accent-ink));
+
+  /* Accents & Headings */
+  --accent-primary: var(--pm-solid-accent, var(--pm-accent));
+  --accent-primary-hover: var(
+    --pm-solid-accent-hover,
+    color-mix(in srgb, var(--accent-primary) 86%, var(--pm-text) 14%)
+  );
+  --accent-primary-ink: var(--pm-accent-text-safe, var(--pm-accent-text));
+  --accent-primary-soft: var(--pm-accent-soft);
+  --accent-primary-border: color-mix(in srgb, var(--accent-primary) 42%, var(--pm-border));
+  --heading-accent: var(--pm-accent-text-safe, var(--pm-accent-text));
+  --heading-rule: color-mix(in srgb, var(--heading-accent) 34%, transparent);
+
+  /* Fonts & Scale */
+  --font-display: var(--pm-font-heading);
+  --font-sans: var(--pm-font-body);
+  --font-mono: var(--pm-font-mono);
+
+  /* Elevation, Glass Highlights & Spatial 3D Bridge */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.22);
+  --shadow-md: var(--pm-surface-shadow, var(--pm-shadow));
+  --shadow-drawer: -12px 0 38px rgba(0, 0, 0, 0.48);
+  --shadow-theme-chip: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-cta-glow: 0 8px 22px -4px color-mix(in srgb, var(--accent-primary) 42%, transparent);
+  --shadow-cta-glow-hover: 0 12px 28px -4px color-mix(in srgb, var(--accent-primary) 54%, transparent);
+  --shadow-3d-rest: var(--pm-surface-shadow, var(--pm-shadow));
+  --shadow-3d-hover: var(--pm-shadow-float);
+  --border-3d-lip: color-mix(in srgb, var(--pm-text) 16%, transparent);
+  --border-3d-hover-lip: color-mix(in srgb, var(--pm-text) 24%, transparent);
+  --border-3d-edge: var(--pm-border);
+  --border-3d-hover: var(--pm-panel-border-hover, var(--pm-border-strong));
+  --glare-3d: var(--pm-rim-highlight, rgba(255, 255, 255, 0.14));
+  --scroll-shadow: color-mix(in srgb, var(--pm-canvas) 82%, transparent);
+
+  /* Semantic Status Colors (Dark Default Polarity - HSL tokens, WCAG AA >= 4.5:1 on --bg-surface) */
+  --accent-green: hsl(142 69% 58%);
+  --accent-green-soft: hsla(142, 71%, 45%, 0.16);
+  --accent-green-border: hsla(142, 69%, 58%, 0.36);
+  --accent-amber: hsl(43 96% 56%);
+  --accent-amber-ink: hsl(45 97% 65%);
+  --accent-amber-soft: hsla(38, 92%, 50%, 0.16);
+  --accent-amber-border: hsla(43, 96%, 56%, 0.38);
+  --accent-crimson: hsl(0 94% 82%);
+  --accent-crimson-soft: hsla(0, 84%, 60%, 0.16);
+  --accent-crimson-border: hsla(0, 91%, 71%, 0.38);
+  --accent-crimson-btn: hsl(0 72% 51%);
+  --accent-crimson-btn-hover: hsl(0 74% 42%);
+  --accent-blue: hsl(212 96% 78%);
+  --accent-blue-soft: hsla(217, 91%, 60%, 0.18);
+  --accent-blue-border: hsla(212, 96%, 78%, 0.38);
+  --accent-cash-bar: var(--accent-primary);
+
+  /* Domain Surfaces, Briefing, Receipt, Code, Charts & Heatmaps */
+  --ai-action-bg: color-mix(in srgb, var(--accent-primary) 16%, var(--bg-surface));
+  --briefing-bg: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-surface));
+  --code-bg: color-mix(in srgb, var(--pm-canvas-deep, var(--pm-canvas)) 86%, var(--bg-surface));
+  --code-ink: var(--pm-text);
+  --receipt-bg: color-mix(in srgb, var(--pm-canvas-deep, var(--pm-canvas)) 72%, var(--bg-surface));
+  --receipt-ink: var(--pm-text);
+  --status-online: hsl(142 69% 58%);
+  --status-offline: hsl(0 91% 71%);
+
+  --chart-bar: color-mix(in srgb, var(--accent-primary) 88%, var(--pm-text) 12%);
+  --chart-bar-active: var(--accent-primary);
+  --chart-bar-muted: color-mix(in srgb, var(--pm-text-muted) 42%, var(--pm-canvas));
+  --chart-bar-secondary: color-mix(in srgb, var(--pm-accent-2, var(--accent-primary)) 78%, var(--pm-text) 22%);
+  --chart-grid: color-mix(in srgb, var(--pm-border-strong) 55%, transparent);
+  --chart-label: var(--pm-text-secondary);
+  --chart-line: var(--accent-primary-ink);
+  --chart-line-amber: hsl(43 96% 56%);
+  --chart-morning-band: hsla(43, 96%, 56%, 0.14);
+
+  --abc-ax-bg: hsla(142, 71%, 45%, 0.22);
+  --abc-mid-bg: hsla(38, 92%, 50%, 0.22);
+  --abc-cz-bg: hsla(0, 84%, 60%, 0.22);
+  --heat-h: 205;
+  --heat-s-base: 58%;
+  --heat-s-delta: 28%;
+  --heat-l-base: 18%;
+  --heat-l-delta: 12%;
+  --heat-border: color-mix(in srgb, var(--pm-text) 14%, transparent);
+}
+
+/* Light Polarity Override (Warm Editorial, Porcelain, Solar Glass, Neumorphism, Brutalism & light custom primary) */
+html[data-pm-theme][data-pm-polarity="light"] {
+  --pm-input-bg: #ffffff;
+  --bg-backdrop: rgba(15, 23, 42, 0.44);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08);
+  --shadow-drawer: -12px 0 32px rgba(15, 23, 42, 0.16);
+  --shadow-theme-chip: 0 1px 4px rgba(15, 23, 42, 0.12);
+  --border-3d-lip: rgba(255, 255, 255, 0.9);
+  --border-3d-hover-lip: rgba(255, 255, 255, 1);
+  --glare-3d: rgba(255, 255, 255, 0.65);
+
+  --accent-green: hsl(144 61% 20%);
+  --accent-green-soft: hsla(144, 61%, 20%, 0.08);
+  --accent-green-border: hsla(144, 61%, 20%, 0.34);
+  --accent-amber: hsl(22 78% 26%);
+  --accent-amber-ink: hsl(22 78% 26%);
+  --accent-amber-soft: hsla(26, 90%, 37%, 0.09);
+  --accent-amber-border: hsla(26, 90%, 37%, 0.36);
+  --accent-crimson: hsl(0 70% 35%);
+  --accent-crimson-soft: hsla(0, 74%, 42%, 0.08);
+  --accent-crimson-border: hsla(0, 74%, 42%, 0.34);
+  --accent-crimson-btn: hsl(0 74% 42%);
+  --accent-crimson-btn-hover: hsl(0 70% 35%);
+  --accent-blue: hsl(224 64% 33%);
+  --accent-blue-soft: hsla(224, 64%, 33%, 0.08);
+  --accent-blue-border: hsla(224, 64%, 33%, 0.34);
+  --accent-primary-soft: color-mix(in srgb, var(--accent-primary) 11%, transparent);
+
+  --status-online: hsl(144 61% 20%);
+  --status-offline: hsl(0 70% 35%);
+  --chart-line-amber: hsl(26 90% 37%);
+  --chart-morning-band: hsla(32, 95%, 44%, 0.14);
+
+  --abc-ax-bg: hsla(144, 61%, 20%, 0.12);
+  --abc-mid-bg: hsla(32, 95%, 44%, 0.14);
+  --abc-cz-bg: hsla(0, 74%, 42%, 0.12);
+  --heat-l-base: 93%;
+  --heat-l-delta: -22%;
+  --heat-border: rgba(15, 23, 42, 0.12);
+}
+
+/* High Contrast WCAG AAA Guardrail across Bridged SupermarketOS Tokens */
+html[data-pm-theme][data-pm-contrast="high"] {
+  --border-hairline: color-mix(in srgb, var(--pm-text) 34%, transparent);
+  --border-strong: color-mix(in srgb, var(--pm-text) 56%, transparent);
+  --border-input: color-mix(in srgb, var(--pm-text) 62%, transparent);
+}
+
+/* Shell, Typography & Contrast Safety Rules for Existing SupermarketOS Markup */
+html[data-pm-theme] body {
+  font-family: var(--font-sans);
+  color: var(--ink-primary);
+}
+
+html[data-pm-theme] :is(button, input, select, textarea, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Danger buttons & alert badges use solid red backgrounds: always enforce crisp white ink regardless of theme accent ink */
+html[data-pm-theme] .btn-danger,
+html[data-pm-theme] .nav-badge.alert {
+  color: #ffffff;
+}
+
+/* Primary button key hints inherit --ink-on-accent (adapts cleanly for dark-ink accents like crystal #54C8FF or white-ink porcelain) */
+html[data-pm-theme] .btn-primary .kbd-hint {
+  color: var(--ink-on-accent);
+  border-color: color-mix(in srgb, var(--ink-on-accent) 34%, transparent);
+  background: color-mix(in srgb, var(--ink-on-accent) 14%, transparent);
+}
+
+/* Snap theme chip colors immediately so WCAG checks never sample mid-transition colors */
+html[data-pm-theme] .theme-chip,
+:root[data-pos-active="true"] .theme-chip,
+[data-pos-clarity="true"] .theme-chip {
+  transition: border-color 0.12s ease !important;
+}
+
+/* Keep .tag-violet accessible on tinted surfaces across light themes */
+html[data-pm-theme][data-pm-polarity="light"] .tag-violet {
+  color: var(--accent-primary-ink);
+}
+
+/* Light-polarity LoginScreen input, placeholder, border & tab contrast */
+html[data-pm-theme][data-pm-polarity="light"] .pm-auth-card input {
+  background: var(--pm-input-bg, var(--bg-surface));
+  color: var(--ink-primary);
+  border-color: var(--border-input);
+}
+
+html[data-pm-theme][data-pm-polarity="light"] .pm-auth-card input::placeholder {
+  color: var(--ink-muted);
+}
+
+html[data-pm-theme][data-pm-polarity="light"] .pm-auth-tabs {
+  background: color-mix(in srgb, var(--ink-primary) 6%, transparent);
+  border-color: var(--border-hairline);
+}
+
+html[data-pm-theme][data-pm-polarity="light"] .pm-auth-tabs button {
+  color: var(--ink-muted);
+}
+
+html[data-pm-theme][data-pm-polarity="light"] .pm-auth-tabs button.is-active {
+  background: #ffffff;
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Gate heavy backdrop-filter blur onto Glass Ultra tier (default "liquid" uses crisp translucent surfaces for <=160ms INP) */
+html:root[data-pm-theme]:not([data-pm-glass="ultra"])
+  :is(
+    .pm-sidebar,
+    .pm-topbar,
+    .pm-glass-panel,
+    .pm-hermes-drawer,
+    .pm-slow-dropdown-panel,
+    .pm-resolution-banner,
+    .pm-auth-card,
+    .pm-theme-menu,
+    .pm-command-palette,
+    .pm-task-dialog,
+    .pm-project-switcher-menu,
+    .pm-slide-drawer,
+    .pm-drawer-backdrop,
+    .pm-bento-analytics-tile,
+    .ai-drawer.pm-copilot-glass,
+    .drawer.pm-feedback-drawer,
+    .pm-ai-floating-bar,
+    .pm-ai-edit-panel,
+    .pm-undo-hud-pill,
+    [data-ai-component][data-ai-surface="glass"],
+    [data-ai-component-id][data-ai-surface="glass"],
+    .login-card,
+    .modal-card,
+    .drawer-panel,
+    .modal,
+    .drawer,
+    .overlay,
+    .sidebar-backdrop,
+    .pm-dialog-backdrop,
+    .pm-popover-backdrop,
+    .pm-command-backdrop
+  ) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html:root[data-pm-theme]:not([data-pm-glass="ultra"]) body {
+  background-attachment: scroll !important;
+}
+
+/* Floating overlay glass polish under Glass Ultra outside POS Clarity, reduced motion, and flat/tactile themes */
+html[data-pm-theme][data-pm-glass="ultra"]:not([data-pos-active="true"]):not([data-pm-motion="reduced"]):not([data-pm-theme="brutalism"]):not([data-pm-theme="neumorphism"]) :is(.login-card, .modal-card, .drawer-panel) {
+  backdrop-filter: blur(var(--pm-glass-blur, 18px)) saturate(var(--pm-glass-saturate, 140%));
+  -webkit-backdrop-filter: blur(var(--pm-glass-blur, 18px)) saturate(var(--pm-glass-saturate, 140%));
+}
+
+/* Gate overlay backdrop-filter blur under reduced motion, reduced transparency, Brutalism & Neumorphism */
+html:root[data-pm-theme]:is([data-pm-motion="reduced"], [data-pm-theme="brutalism"], [data-pm-theme="neumorphism"])
+  :is(
+    .pm-sidebar,
+    .pm-topbar,
+    .pm-glass-panel,
+    .pm-hermes-drawer,
+    .pm-slow-dropdown-panel,
+    .pm-resolution-banner,
+    .pm-auth-card,
+    .pm-theme-menu,
+    .pm-command-palette,
+    .pm-task-dialog,
+    .pm-project-switcher-menu,
+    .pm-slide-drawer,
+    .pm-drawer-backdrop,
+    .pm-bento-analytics-tile,
+    .ai-drawer.pm-copilot-glass,
+    .drawer.pm-feedback-drawer,
+    .pm-ai-floating-bar,
+    .pm-ai-edit-panel,
+    [data-ai-component][data-ai-surface="glass"],
+    [data-ai-component-id][data-ai-surface="glass"],
+    .login-card,
+    .modal-card,
+    .drawer-panel,
+    .modal,
+    .drawer,
+    .overlay,
+    .sidebar-backdrop,
+    .pm-dialog-backdrop,
+    .pm-popover-backdrop,
+    .pm-command-backdrop
+  ) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html:root[data-pm-theme]:is([data-pm-theme="brutalism"], [data-pm-theme="neumorphism"])
+  :is(
+    .ai-drawer.pm-copilot-glass,
+    .drawer.pm-feedback-drawer,
+    .pm-ai-floating-bar,
+    .pm-ai-edit-panel,
+    .pm-theme-menu,
+    .pm-slide-drawer,
+    .pm-task-dialog,
+    .pm-project-switcher-menu,
+    .modal,
+    .drawer
+  ) {
+  background: var(--bg-surface, var(--pm-surface-primary-bg, var(--pm-canvas))) !important;
+  color: var(--ink-primary, var(--pm-text)) !important;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-reduced-motion: reduce) {
+  html:root[data-pm-theme]
+    :is(
+      .pm-sidebar,
+      .pm-topbar,
+      .pm-glass-panel,
+      .pm-hermes-drawer,
+      .pm-slow-dropdown-panel,
+      .pm-resolution-banner,
+      .pm-auth-card,
+      .pm-theme-menu,
+      .pm-command-palette,
+      .pm-task-dialog,
+      .pm-project-switcher-menu,
+      .pm-slide-drawer,
+      .pm-drawer-backdrop,
+      .pm-bento-analytics-tile,
+      .ai-drawer.pm-copilot-glass,
+      .drawer.pm-feedback-drawer,
+      .pm-ai-floating-bar,
+      .pm-ai-edit-panel,
+      [data-ai-component][data-ai-surface="glass"],
+      [data-ai-component-id][data-ai-surface="glass"],
+      .login-card,
+      .modal-card,
+      .drawer-panel,
+      .modal,
+      .drawer,
+      .overlay,
+      .sidebar-backdrop,
+      .pm-dialog-backdrop,
+      .pm-popover-backdrop,
+      .pm-command-backdrop
+    ) {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  html:root[data-pm-theme]
+    :is(
+      .ai-drawer.pm-copilot-glass,
+      .drawer.pm-feedback-drawer,
+      .pm-ai-floating-bar,
+      .pm-ai-edit-panel,
+      .pm-theme-menu,
+      .pm-slide-drawer,
+      .pm-task-dialog,
+      .pm-project-switcher-menu,
+      .modal,
+      .drawer,
+      .modal-card,
+      .drawer-panel
+    ) {
+    background: var(--bg-surface, var(--pm-canvas)) !important;
+  }
+}
+
+/* Gate continuous ambient orb drift onto Motion Cinematic tier (default "balanced" paints static orbs) */
+html:root[data-pm-theme]:not([data-pm-motion="cinematic"])
+  :is(.pm-orb, .pm-orb-1, .pm-orb-2, .pm-orb-3, .pm-bg-orb) {
+  animation: none !important;
+  will-change: auto !important;
+}
+
+/* Cursor Reactivity spotlight & magnetic compatibility on bridged SupermarketOS interactive cards */
+html[data-pm-theme]:not([data-pm-motion="reduced"]):not([data-pos-active="true"])
+  :is(
+    .kpi-tile,
+    .briefing-bullet,
+    .abc-cell,
+    .did-card,
+    .foundation-bar,
+    .ai-starter-btn,
+    .quick-sku-btn,
+    .nav-btn
+  )[data-pm-cursor] {
+  position: relative;
+}
+
+html[data-pm-theme]:not([data-pm-motion="reduced"]):not([data-pos-active="true"])
+  :is(
+    .kpi-tile,
+    .briefing-bullet,
+    .abc-cell,
+    .did-card,
+    .foundation-bar,
+    .ai-starter-btn,
+    .quick-sku-btn,
+    .nav-btn
+  )[data-pm-cursor="active"] {
+  border-color: var(--accent-primary-border);
+}
+
+/* ============================================================================
+   ADAPTIVE POS CLARITY MODE
+   Triggered when POS register is active (:root[data-pos-active="true"])
+   or inside explicit [data-pos-clarity="true"] regions.
+   Guarantees zero backdrop-filter cost, crisp opaque high-contrast surfaces,
+   zero 3D transforms, and stable 1024x768 checkout ergonomics & INP <= 200ms.
+   ============================================================================ */
+:root[data-pos-active="true"] .pm-ambient-orbs,
+:root[data-pos-active="true"] .pm-liquid-ambient-orbs,
+:root[data-pos-active="true"] .pm-bg-orb,
+:root[data-pos-active="true"] .pm-orb,
+:root[data-pos-active="true"] .pm-cursor-fx-layer,
+:root[data-pos-active="true"] .pm-cursor-ambient-aura,
+:root[data-pos-active="true"] .pm-click-ripple-host,
+[data-pos-clarity="true"] .pm-ambient-orbs,
+[data-pos-clarity="true"] .pm-liquid-ambient-orbs,
+[data-pos-clarity="true"] .pm-bg-orb,
+[data-pos-clarity="true"] .pm-orb {
+  display: none !important;
+  opacity: 0 !important;
+  animation: none !important;
+}
+
+:root[data-pos-active="true"]
+  :is(.pm-sidebar, .pm-topbar, .panel, .pos-receipt-panel, .cart-lines, .modal-card, .drawer-panel, .pm-glass-panel, .pm-slow-dropdown-panel, .pm-resolution-banner),
+[data-pos-clarity="true"],
+[data-pos-clarity="true"] :is(.panel, .pos-receipt-panel, .cart-lines, .modal-card, .drawer-panel, .pm-glass-panel) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-pos-active="true"] :is(.panel, .pos-receipt-panel, .cart-lines, .pm-glass-panel),
+[data-pos-clarity="true"] :is(.panel, .pos-receipt-panel, .cart-lines, .pm-glass-panel) {
+  background: var(--pm-surface-primary-color, var(--pm-canvas));
+  border-color: var(--border-strong);
+  --rx: 0deg;
+  --ry: 0deg;
+  --gx: 50%;
+  --gy: 50%;
+}
+
+:root[data-pos-active="true"][data-pm-polarity="light"] :is(.panel, .pos-receipt-panel, .cart-lines, .pm-glass-panel),
+html[data-pm-polarity="light"] [data-pos-clarity="true"] :is(.panel, .pos-receipt-panel, .cart-lines, .pm-glass-panel) {
+  background: #ffffff;
+}
+
+:root[data-pos-active="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor]),
+:root[data-pos-active="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor]):hover,
+:root[data-pos-active="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor]):active,
+:root[data-pos-active="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor])[data-pm-cursor="active"],
+[data-pos-clarity="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor]),
+[data-pos-clarity="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor]):hover,
+[data-pos-clarity="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor]):active,
+[data-pos-clarity="true"]
+  :is(.panel, .pos-receipt-panel, .kpi-tile, .quick-sku-btn, .pm-glass-panel, .is-3d-active, [data-pm-cursor])[data-pm-cursor="active"] {
+  transform: none !important;
+  perspective: none !important;
+  transform-style: flat !important;
+  will-change: auto !important;
+}
+
+:root[data-pos-active="true"] [data-pm-cursor]::after,
+[data-pos-clarity="true"] [data-pm-cursor]::after {
+  display: none !important;
+}
+
+/* Protect 1024x768 checkout ergonomics even when user selects Spacious font scale */
+:root[data-pos-active="true"] [data-pos-clarity="true"],
+[data-pos-clarity="true"] {
+  --space-scale: 1;
+}
+
+@media (max-width: 1120px) {
+  :root[data-pos-active="true"] .pos-grid {
+    gap: 12px;
+  }
+  :root[data-pos-active="true"] .pos-receipt-panel {
+    max-height: calc(100vh - 88px);
+  }
+}
+
+/* Targeted reduced-motion accessibility guarantee after bridged rules */
+@media (prefers-reduced-motion: reduce) {
+  html:root {
+    scroll-behavior: auto;
+  }
+  .pm-liquid-ambient-orbs,
+  .pm-orb,
+  .pm-auth-orb {
+    display: none;
+    animation: none;
+  }
+  .pm-glass-panel:hover,
+  .pm-bento-kpi-card:hover,
+  .pm-appearance-theme-card:hover,
+  .kpi-tile:hover,
+  .quick-sku-btn:hover:not(:disabled) {
+    transform: none;
+  }
+  .pm-stagger-item,
+  .pm-view,
+  .pm-page,
+  .pm-undo-hud-pill {
+    animation: none;
+  }
+}
+
+/* Tokenized Undo / Redo HUD (gated Glass Ultra blur, no blur in POS Clarity, reduced-motion safe) */
+.pm-undo-hud {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9990;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  font-family: inherit;
+}
+
+.pm-undo-hud-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-surface, var(--pm-surface-primary-bg, #111827));
+  color: var(--ink-primary, var(--pm-text, #f8fafc));
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: var(--shadow-lg, 0 8px 24px -4px rgba(0, 0, 0, 0.35));
+  border: 1px solid var(--accent-primary-border, var(--border-hairline));
+  animation: pm-slide-up 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  max-width: 360px;
+  line-height: 1.35;
+}
+
+.pm-undo-hud-pill[data-feedback-type="undo"] {
+  border-color: var(--accent-blue, var(--accent-primary-border));
+}
+
+.pm-undo-hud-pill[data-feedback-type="redo"] {
+  border-color: var(--accent-violet, var(--accent-primary-border));
+}
+
+.pm-undo-hud-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+html[data-pm-theme][data-pm-glass="ultra"]:not([data-pos-active="true"]):not([data-pm-motion="reduced"]):not([data-pm-theme="brutalism"]):not([data-pm-theme="neumorphism"])
+  .pm-undo-hud-pill {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+html[data-pm-motion="reduced"] .pm-undo-hud-pill {
+  animation: none;
+}

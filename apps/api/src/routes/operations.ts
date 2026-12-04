@@ -25,6 +25,7 @@ import {
   db,
   departments,
   inventoryBatches,
+  locationStockBalances,
   productBarcodes,
   productionBatches,
   products,
@@ -43,6 +44,11 @@ import {
 } from "../db/index.js";
 import { env } from "../config/env.js";
 import { buildZplBarcodeCommand, getDateAndHourInTimezone, sanitizeZpl } from "../lib/helpers.js";
+import {
+  adjustLocationStockTx,
+  getDefaultReceivingLocationIdTx,
+  getDefaultSellingLocationIdTx,
+} from "../lib/locationStock.js";
 import { depleteFefoBatchesTx, getLiveStockForProductsTx } from "../lib/stockLedger.js";
 import { requireRole } from "../plugins/auth.js";
 import { getOrCreateStoreSettings } from "../services/payments.js";
@@ -189,22 +195,27 @@ export async function operationsRoutes(app: FastifyInstance) {
         const varianceUnits = countedUnits - expectedUnits;
         const nextStatus =
           parsed.data.markVerifiedOk || varianceUnits === 0 ? "verified_ok" : "recounted";
+        const salesFloorId = await getDefaultSellingLocationIdTx(tx);
 
         if (varianceUnits > 0) {
           await tx.insert(stockMovements).values({
             id: generateUuidV7(),
             productId,
+            locationId: salesFloorId,
             qtyDelta: varianceUnits,
             unitCostCents: lockedProd.avgCostCents,
             reason: "count_adj",
             folded: false,
           });
         } else if (varianceUnits < 0) {
-          const fefoRes = await depleteFefoBatchesTx(tx, productId, Math.abs(varianceUnits));
+          const fefoRes = await depleteFefoBatchesTx(tx, productId, Math.abs(varianceUnits), {
+            locationId: salesFloorId,
+          });
           const adjMovements: (typeof stockMovements.$inferInsert)[] = fefoRes.allocations.map((a) => ({
             id: generateUuidV7(),
             productId,
             batchId: a.batchId,
+            locationId: salesFloorId,
             qtyDelta: -a.qty,
             unitCostCents: lockedProd.avgCostCents,
             reason: "count_adj",
@@ -215,6 +226,7 @@ export async function operationsRoutes(app: FastifyInstance) {
               id: generateUuidV7(),
               productId,
               batchId: null,
+              locationId: salesFloorId,
               qtyDelta: -fefoRes.unbatchedRemainder,
               unitCostCents: lockedProd.avgCostCents,
               reason: "count_adj",
@@ -224,6 +236,15 @@ export async function operationsRoutes(app: FastifyInstance) {
           if (adjMovements.length > 0) {
             await tx.insert(stockMovements).values(adjMovements);
           }
+        }
+
+        if (varianceUnits !== 0) {
+          await adjustLocationStockTx(tx, {
+            locationId: salesFloorId,
+            productId,
+            qtyDelta: varianceUnits,
+            clampAtZero: true,
+          });
         }
 
         await tx
@@ -1056,22 +1077,27 @@ ${buildZplBarcodeCommand(r.barcode)}
             const expected = liveMap.get(lockedProd.id) ?? 0;
             const variance = parsed.data.actualQty - expected;
             stockVarianceUnits = variance;
+            const salesFloorId = await getDefaultSellingLocationIdTx(tx);
             if (variance > 0) {
               await tx.insert(stockMovements).values({
                 id: generateUuidV7(),
                 productId: lockedProd.id,
+                locationId: salesFloorId,
                 qtyDelta: variance,
                 unitCostCents: lockedProd.avgCostCents,
                 reason: "count_adj",
                 folded: false,
               });
             } else if (variance < 0) {
-              const fefoRes = await depleteFefoBatchesTx(tx, lockedProd.id, Math.abs(variance));
+              const fefoRes = await depleteFefoBatchesTx(tx, lockedProd.id, Math.abs(variance), {
+                locationId: salesFloorId,
+              });
               const adjMovements: (typeof stockMovements.$inferInsert)[] = fefoRes.allocations.map(
                 (a) => ({
                   id: generateUuidV7(),
                   productId: lockedProd.id,
                   batchId: a.batchId,
+                  locationId: salesFloorId,
                   qtyDelta: -a.qty,
                   unitCostCents: lockedProd.avgCostCents,
                   reason: "count_adj",
@@ -1083,6 +1109,7 @@ ${buildZplBarcodeCommand(r.barcode)}
                   id: generateUuidV7(),
                   productId: lockedProd.id,
                   batchId: null,
+                  locationId: salesFloorId,
                   qtyDelta: -fefoRes.unbatchedRemainder,
                   unitCostCents: lockedProd.avgCostCents,
                   reason: "count_adj",
@@ -1092,6 +1119,14 @@ ${buildZplBarcodeCommand(r.barcode)}
               if (adjMovements.length > 0) {
                 await tx.insert(stockMovements).values(adjMovements);
               }
+            }
+            if (variance !== 0) {
+              await adjustLocationStockTx(tx, {
+                locationId: salesFloorId,
+                productId: lockedProd.id,
+                qtyDelta: variance,
+                clampAtZero: true,
+              });
             }
             await tx
               .update(analyticsPhantomStock)
@@ -1396,8 +1431,12 @@ ${buildZplBarcodeCommand(r.barcode)}
 
         const batchId = generateUuidV7();
         let totalIngredientCostCents = 0;
+        const [salesFloorId, backroomId] = await Promise.all([
+          getDefaultSellingLocationIdTx(tx),
+          getDefaultReceivingLocationIdTx(tx),
+        ]);
 
-        // 1. Deduct raw ingredients via locked FEFO batches + production_out stock movements
+        // 1. Deduct raw ingredients via locked FEFO batches + production_out stock movements + location stock sync
         const orderedIngs = [...ings].sort((a, b) =>
           a.ingredientProductId.localeCompare(b.ingredientProductId)
         );
@@ -1409,12 +1448,67 @@ ${buildZplBarcodeCommand(r.barcode)}
             : consumeUnits * ing.avgCostCents;
           totalIngredientCostCents += lineCost;
 
-          const fefoRes = await depleteFefoBatchesTx(tx, ing.ingredientProductId, consumeUnits);
+          let ingredientLocId = salesFloorId;
+          if (backroomId !== salesFloorId) {
+            const [backroomBal] = await tx
+              .select({ quantity: locationStockBalances.quantity })
+              .from(locationStockBalances)
+              .where(
+                and(
+                  eq(locationStockBalances.locationId, backroomId),
+                  eq(locationStockBalances.productId, ing.ingredientProductId)
+                )
+              )
+              .limit(1);
+            const backroomQty = Number(backroomBal?.quantity ?? 0);
+            if (backroomQty >= consumeUnits) {
+              ingredientLocId = backroomId;
+              await adjustLocationStockTx(tx, {
+                locationId: backroomId,
+                productId: ing.ingredientProductId,
+                qtyDelta: -consumeUnits,
+                clampAtZero: true,
+              });
+            } else if (backroomQty > 0) {
+              ingredientLocId = backroomId;
+              await adjustLocationStockTx(tx, {
+                locationId: backroomId,
+                productId: ing.ingredientProductId,
+                qtyDelta: -backroomQty,
+                clampAtZero: true,
+              });
+              await adjustLocationStockTx(tx, {
+                locationId: salesFloorId,
+                productId: ing.ingredientProductId,
+                qtyDelta: -(consumeUnits - backroomQty),
+                clampAtZero: true,
+              });
+            } else {
+              await adjustLocationStockTx(tx, {
+                locationId: salesFloorId,
+                productId: ing.ingredientProductId,
+                qtyDelta: -consumeUnits,
+                clampAtZero: true,
+              });
+            }
+          } else {
+            await adjustLocationStockTx(tx, {
+              locationId: salesFloorId,
+              productId: ing.ingredientProductId,
+              qtyDelta: -consumeUnits,
+              clampAtZero: true,
+            });
+          }
+
+          const fefoRes = await depleteFefoBatchesTx(tx, ing.ingredientProductId, consumeUnits, {
+            locationId: ingredientLocId,
+          });
           const ingMovements: (typeof stockMovements.$inferInsert)[] = fefoRes.allocations.map(
             (a) => ({
               id: generateUuidV7(),
               productId: ing.ingredientProductId,
               batchId: a.batchId,
+              locationId: ingredientLocId,
               qtyDelta: -a.qty,
               unitCostCents: ing.avgCostCents,
               reason: "production_out",
@@ -1427,6 +1521,7 @@ ${buildZplBarcodeCommand(r.barcode)}
               id: generateUuidV7(),
               productId: ing.ingredientProductId,
               batchId: null,
+              locationId: ingredientLocId,
               qtyDelta: -fefoRes.unbatchedRemainder,
               unitCostCents: ing.avgCostCents,
               reason: "production_out",
@@ -1454,11 +1549,12 @@ ${buildZplBarcodeCommand(r.barcode)}
           .toISOString()
           .slice(0, 10);
 
-        // 3. Create finished FEFO inventory batch + production_in stock movement
+        // 3. Create finished FEFO inventory batch + production_in stock movement + SALES_FLOOR location stock sync
         const [newFefoBatch] = await tx
           .insert(inventoryBatches)
           .values({
             productId: outProd.id,
+            locationId: salesFloorId,
             lotCode,
             bestBeforeDate,
             unitCostCents: effectiveUnitCostCents,
@@ -1468,10 +1564,18 @@ ${buildZplBarcodeCommand(r.barcode)}
           })
           .returning();
 
+        await adjustLocationStockTx(tx, {
+          locationId: salesFloorId,
+          productId: outProd.id,
+          qtyDelta: data.actualOutputUnits,
+          clampAtZero: true,
+        });
+
         await tx.insert(stockMovements).values({
           id: generateUuidV7(),
           productId: outProd.id,
           batchId: newFefoBatch.id,
+          locationId: salesFloorId,
           qtyDelta: data.actualOutputUnits,
           unitCostCents: effectiveUnitCostCents,
           reason: "production_in",
@@ -1485,6 +1589,7 @@ ${buildZplBarcodeCommand(r.barcode)}
             id: generateUuidV7(),
             productId: outProd.id,
             batchId: newFefoBatch.id,
+            locationId: salesFloorId,
             qtyDelta: 0,
             unitCostCents: effectiveUnitCostCents,
             reason: "trim_waste",

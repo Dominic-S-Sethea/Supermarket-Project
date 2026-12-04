@@ -29,8 +29,10 @@ const posReversalsTotal: Record<"void" | "refund", number> = {
   refund: 0,
 };
 
+export type SseStreamType = "ai_copilot" | "stock_events";
+
 // Active SSE stream registry & metrics (H-20, H-21)
-const activeSseResponses = new Set<ServerResponse>();
+const activeSseResponses = new Map<ServerResponse, SseStreamType>();
 const sseStreamsTotal: Record<"completed" | "error" | "aborted", number> = {
   completed: 0,
   error: 0,
@@ -92,9 +94,10 @@ export function recordPosSaleMetric(kind: "sale" | "void" | "refund"): void {
  * and graceful shutdown draining (H-21). Returns a cleanup callback.
  */
 export function registerActiveSseResponse(
-  res: ServerResponse
+  res: ServerResponse,
+  streamType: SseStreamType = "ai_copilot"
 ): (outcome: "completed" | "error" | "aborted") => void {
-  activeSseResponses.add(res);
+  activeSseResponses.set(res, streamType);
   let finished = false;
   return (outcome) => {
     if (finished) return;
@@ -109,7 +112,7 @@ export function registerActiveSseResponse(
  */
 export function closeAllActiveSseResponses(): number {
   let closed = 0;
-  for (const res of Array.from(activeSseResponses)) {
+  for (const res of Array.from(activeSseResponses.keys())) {
     activeSseResponses.delete(res);
     sseStreamsTotal.aborted += 1;
     try {
@@ -219,6 +222,15 @@ export function registerMetrics(app: FastifyInstance) {
 
     const mem = process.memoryUsage();
     const analyticsFreshness = await getAnalyticsFreshness();
+    let activeAiCopilotStreams = 0;
+    let activeStockEventStreams = 0;
+    for (const streamType of activeSseResponses.values()) {
+      if (streamType === "stock_events") {
+        activeStockEventStreams += 1;
+      } else {
+        activeAiCopilotStreams += 1;
+      }
+    }
 
     const lines: string[] = [
       "# HELP http_requests_total Total HTTP requests handled by SupermarketOS API",
@@ -274,10 +286,11 @@ export function registerMetrics(app: FastifyInstance) {
       "# TYPE supermarket_pos_reversals_total counter",
       `supermarket_pos_reversals_total{kind="void"} ${posReversalsTotal.void}`,
       `supermarket_pos_reversals_total{kind="refund"} ${posReversalsTotal.refund}`,
-      "# HELP supermarket_sse_active_streams Currently open AI Copilot SSE streams",
+      "# HELP supermarket_sse_active_streams Currently open SSE streams by stream type",
       "# TYPE supermarket_sse_active_streams gauge",
-      `supermarket_sse_active_streams ${activeSseResponses.size}`,
-      "# HELP supermarket_sse_streams_total Total AI Copilot SSE streams by terminal status",
+      `supermarket_sse_active_streams{stream="ai_copilot"} ${activeAiCopilotStreams}`,
+      `supermarket_sse_active_streams{stream="stock_events"} ${activeStockEventStreams}`,
+      "# HELP supermarket_sse_streams_total Total SSE streams by terminal status",
       "# TYPE supermarket_sse_streams_total counter",
       `supermarket_sse_streams_total{status="completed"} ${sseStreamsTotal.completed}`,
       `supermarket_sse_streams_total{status="error"} ${sseStreamsTotal.error}`,

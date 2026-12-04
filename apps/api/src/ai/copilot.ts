@@ -320,42 +320,84 @@ async function runGeminiInteractionsTurnStream(
     let roundInteractionId: string | null = null;
     let roundFnCalls: { id: string; name: string; arguments: Record<string, unknown> }[] = [];
 
-    const stream = await raceWithTimeoutAndAbort(
-      ai.interactions.create(
-        {
-          model,
-          input: currentInput,
-          system_instruction: SYSTEM_INSTRUCTION,
-          tools: COPILOT_TOOLS as unknown as Parameters<typeof ai.interactions.create>[0]["tools"],
-          previous_interaction_id: storeInteractions ? currentPrevId : undefined,
-          store: storeInteractions,
-          stream: true,
-        },
-        { signal, timeout: env.geminiTimeoutMs }
-      ),
-      env.geminiTimeoutMs,
-      signal
-    );
+    const roundController = new AbortController();
+    const onExternalAbort = () => roundController.abort();
+    if (signal) {
+      if (signal.aborted) throw createAbortError("Copilot stream aborted");
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const deadlineAt = Date.now() + env.geminiTimeoutMs;
+    let timedOut = false;
+    const roundTimer = setTimeout(() => {
+      timedOut = true;
+      roundController.abort();
+    }, env.geminiTimeoutMs);
 
-    for await (const event of stream) {
-      if (signal?.aborted) throw createAbortError("Copilot stream aborted");
-      if (event.event_type === "step.delta" && event.delta.type === "text" && event.delta.text) {
-        fullText += event.delta.text;
-        emit({ type: "delta", text: event.delta.text });
-      } else if (event.event_type === "interaction.completed") {
-        roundInteractionId = event.interaction.id ?? null;
-        const steps = event.interaction.steps ?? [];
-        roundFnCalls = steps
-          .filter(
-            (s): s is Extract<NonNullable<typeof steps>[number], { type: "function_call" }> =>
-              s.type === "function_call"
-          )
-          .slice(0, MAX_TOOL_CALLS_PER_ROUND)
-          .map((fc) => ({
-            id: fc.id,
-            name: fc.name,
-            arguments: (fc.arguments ?? {}) as Record<string, unknown>,
-          }));
+    let closeIterator: (() => Promise<unknown>) | undefined;
+    try {
+      const stream = await raceWithTimeoutAndAbort(
+        ai.interactions.create(
+          {
+            model,
+            input: currentInput,
+            system_instruction: SYSTEM_INSTRUCTION,
+            tools: COPILOT_TOOLS as unknown as Parameters<typeof ai.interactions.create>[0]["tools"],
+            previous_interaction_id: storeInteractions ? currentPrevId : undefined,
+            store: storeInteractions,
+            stream: true,
+          },
+          { signal: roundController.signal, timeout: env.geminiTimeoutMs }
+        ),
+        Math.max(1, deadlineAt - Date.now()),
+        signal
+      );
+
+      const iterator = stream[Symbol.asyncIterator]();
+      closeIterator = () => iterator.return?.() ?? Promise.resolve();
+      while (true) {
+        if (signal?.aborted) throw createAbortError("Copilot stream aborted");
+        if (timedOut) {
+          throw new Error(`Gemini stream timed out after ${env.geminiTimeoutMs}ms`);
+        }
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          timedOut = true;
+          roundController.abort();
+          throw new Error(`Gemini stream timed out after ${env.geminiTimeoutMs}ms`);
+        }
+        const step = await raceWithTimeoutAndAbort(iterator.next(), remainingMs, signal);
+        if (step.done) break;
+        const event = step.value;
+        if (signal?.aborted) throw createAbortError("Copilot stream aborted");
+        if (event.event_type === "step.delta" && event.delta.type === "text" && event.delta.text) {
+          fullText += event.delta.text;
+          emit({ type: "delta", text: event.delta.text });
+        } else if (event.event_type === "interaction.completed") {
+          roundInteractionId = event.interaction.id ?? null;
+          const steps = event.interaction.steps ?? [];
+          roundFnCalls = steps
+            .filter(
+              (s): s is Extract<NonNullable<typeof steps>[number], { type: "function_call" }> =>
+                s.type === "function_call"
+            )
+            .slice(0, MAX_TOOL_CALLS_PER_ROUND)
+            .map((fc) => ({
+              id: fc.id,
+              name: fc.name,
+              arguments: (fc.arguments ?? {}) as Record<string, unknown>,
+            }));
+        }
+      }
+    } catch (err) {
+      if (timedOut && !signal?.aborted) {
+        throw new Error(`Gemini stream timed out after ${env.geminiTimeoutMs}ms`, { cause: err });
+      }
+      throw err;
+    } finally {
+      clearTimeout(roundTimer);
+      signal?.removeEventListener("abort", onExternalAbort);
+      if (closeIterator) {
+        void closeIterator().catch(() => {});
       }
     }
 

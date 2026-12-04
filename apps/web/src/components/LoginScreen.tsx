@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { UserRole } from "@supermarket/shared/dtos";
-import { KeyRound, ShieldCheck, Database } from "lucide-react";
+import { Database, KeyRound, ShieldCheck } from "lucide-react";
 import { apiPost } from "../api";
 import type { ThemeId } from "../lib/theme";
 import { ThemeSwitcher } from "./ThemeSwitcher";
@@ -13,7 +13,9 @@ export interface SessionUser {
 }
 
 const SHOW_DEMO_PERSONAS =
-  import.meta.env.DEV && import.meta.env.VITE_ENABLE_DEMO_LOGIN === "true";
+  import.meta.env.DEV &&
+  import.meta.env.MODE === "development" &&
+  import.meta.env.VITE_ENABLE_DEMO_LOGIN === "true";
 
 const DEMO_PERSONAS: { label: string; role: string; username: string; pin: string }[] =
   SHOW_DEMO_PERSONAS
@@ -31,7 +33,7 @@ export function LoginScreen({
   sessionNotice,
   apiHealthy = true,
   onRetryConnection,
-  theme = "light",
+  theme,
   onThemeChange,
 }: {
   onLoggedIn: (user: SessionUser) => void;
@@ -47,10 +49,25 @@ export function LoginScreen({
   const [errorField, setErrorField] = useState<"username" | "pin" | "both" | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const usernameRef = useRef<HTMLInputElement>(null);
+  const pinRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.scrollTo?.(0, 0);
+    }
     usernameRef.current?.focus();
   }, []);
+
+  const focusField = (target: "username" | "pin", selectAll = false) => {
+    if (typeof window === "undefined") return;
+    window.requestAnimationFrame(() => {
+      const el = target === "username" ? usernameRef.current : pinRef.current;
+      el?.focus();
+      if (selectAll) {
+        el?.select();
+      }
+    });
+  };
 
   const submitLogin = async (u = username, p = pin) => {
     const cleanUser = u.trim();
@@ -58,11 +75,13 @@ export function LoginScreen({
     if (!cleanUser) {
       setError("Enter your staff username.");
       setErrorField("username");
+      focusField("username");
       return;
     }
     if (cleanPin.length < 4 || cleanPin.length > 64) {
       setError("Staff PIN or password must be 4 to 64 characters.");
       setErrorField("pin");
+      focusField("pin", true);
       return;
     }
     setError(null);
@@ -77,41 +96,63 @@ export function LoginScreen({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sign-in failed");
       setErrorField("both");
+      focusField("pin", true);
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    void submitLogin();
+  };
+
   return (
-    <div className="login-shell">
-      <main className="login-card">
-        <div className="brand-lockup">
-          <div className="brand-mark" aria-hidden="true">S</div>
-          <div>
-            <div className="brand-title">SupermarketOS</div>
-            <div className="brand-sub">
-              3,120+ SKU Retail Operations, Offline POS &amp; Gemini AI Copilot
+    <div className="pm-auth-shell login-shell">
+      <div className="pm-auth-orb pm-auth-orb-one" aria-hidden="true" />
+      <div className="pm-auth-orb pm-auth-orb-two" aria-hidden="true" />
+
+      <main className="pm-auth-card login-card">
+        <header className="pm-auth-header">
+          <div
+            className="pm-auth-logo-wrap"
+            style={{ padding: "18px 20px 16px", gap: 10 }}
+          >
+            <div
+              className="brand-mark"
+              aria-hidden="true"
+              style={{ width: 46, height: 46, fontSize: 21 }}
+            >
+              S
             </div>
+            <span className="pm-auth-wordmark">
+              <span className="pm-auth-wordmark-title">SupermarketOS</span>
+              <span className="pm-auth-wordmark-sub">Retail · POS · AI</span>
+            </span>
           </div>
-        </div>
 
-        {onThemeChange && (
-          <div style={{ marginBottom: 16 }}>
-            <ThemeSwitcher theme={theme} onChange={onThemeChange} variant="surface" />
-          </div>
-        )}
+          <h1>Staff Sign-In</h1>
+          <p>
+            {SHOW_DEMO_PERSONAS
+              ? "3,120+ SKU Retail Operations, Offline POS & Gemini AI Copilot — pick a local dev role or sign in."
+              : "3,120+ SKU Retail Operations, Offline POS & Gemini AI Copilot"}
+          </p>
+        </header>
 
-        <div className="editorial-heading-block compact">
-          <h1 className="editorial-heading">
-            Staff <span className="heading-accent">Sign-In</span>
-          </h1>
-          <div className="heading-rule" aria-hidden="true" />
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "center",
+            marginTop: 14,
+            marginBottom: 16,
+          }}
+        >
+          <ThemeSwitcher
+            theme={theme}
+            onChange={onThemeChange}
+            variant="surface"
+          />
         </div>
-        <p className="panel-desc" style={{ marginBottom: 16 }}>
-          {SHOW_DEMO_PERSONAS
-            ? "Enter your staff username and PIN, or pick a local dev role below."
-            : "Enter your staff username and PIN / password to start your shift."}
-        </p>
 
         {!apiHealthy && (
           <div className="banner banner-amber" role="alert" style={{ marginBottom: 14 }}>
@@ -136,15 +177,7 @@ export function LoginScreen({
           </div>
         )}
 
-        <form
-          noValidate
-          className="stack-md"
-          style={{ gap: 12 }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submitLogin();
-          }}
-        >
+        <form noValidate className="stack-md" style={{ gap: 12 }} onSubmit={handleSubmit}>
           <div className="field">
             <label htmlFor="login-username">Username</label>
             <input
@@ -154,6 +187,7 @@ export function LoginScreen({
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               autoComplete="username"
+              placeholder="e.g. cashier1 or owner"
               aria-invalid={Boolean(error && (errorField === "username" || errorField === "both")) || undefined}
               aria-describedby={error ? "login-error-alert" : undefined}
               disabled={submitting}
@@ -163,12 +197,14 @@ export function LoginScreen({
           <div className="field">
             <label htmlFor="login-pin">Staff PIN / Password</label>
             <input
+              ref={pinRef}
               id="login-pin"
               className="input mono"
               type="password"
               value={pin}
               onChange={(e) => setPin(e.target.value)}
               autoComplete="current-password"
+              placeholder="4–64 character staff PIN"
               aria-invalid={Boolean(error && (errorField === "pin" || errorField === "both")) || undefined}
               aria-describedby={error ? "login-error-alert" : undefined}
               disabled={submitting}
@@ -215,14 +251,13 @@ export function LoginScreen({
             </div>
           </div>
         )}
-        <div className="login-foundation">
-          <div className="foundation-bar foundation-sky">
-            <span className="foundation-bar-icon" aria-hidden="true">
-              <Database size={14} />
-            </span>
-            <span className="foundation-bar-label">POSTGRESQL LEDGER · OFFLINE POS CACHE · RBAC</span>
-          </div>
-        </div>
+
+        <footer>
+          <Database size={14} aria-hidden="true" />
+          <span className="mono" style={{ fontSize: 11, letterSpacing: "0.06em" }}>
+            POSTGRESQL LEDGER · OFFLINE POS CACHE · RBAC
+          </span>
+        </footer>
       </main>
     </div>
   );

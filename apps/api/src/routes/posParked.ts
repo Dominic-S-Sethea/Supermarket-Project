@@ -161,7 +161,15 @@ export async function posParkedRoutes(app: FastifyInstance) {
             .where(eq(customers.id, recalled.customerId))
             .limit(1);
           if (c && !c.phone.startsWith("ANON-")) {
-            customer = c;
+            customer = {
+              ...c,
+              phone:
+                actor.role === "cashier"
+                  ? c.phone.length >= 4
+                    ? `***-${c.phone.slice(-4)}`
+                    : "***"
+                  : c.phone,
+            };
           }
         }
 
@@ -184,13 +192,30 @@ export async function posParkedRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: "Invalid parked basket ID format." });
       }
       const actor = req.authUser!;
-      const cancelled = await db.transaction(async (tx) => {
+      const outcome = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(parkedBaskets)
+          .where(and(eq(parkedBaskets.id, id), eq(parkedBaskets.status, "parked")))
+          .for("update");
+        if (!existing) {
+          return { status: 404 as const, error: "Active parked basket not found." };
+        }
+        if (
+          actor.role === "cashier" &&
+          existing.cashierUserId &&
+          existing.cashierUserId !== actor.id
+        ) {
+          return {
+            status: 403 as const,
+            error: "Cashiers cannot cancel another cashier's parked basket.",
+          };
+        }
         const [row] = await tx
           .update(parkedBaskets)
           .set({ status: "cancelled" })
-          .where(and(eq(parkedBaskets.id, id), eq(parkedBaskets.status, "parked")))
+          .where(eq(parkedBaskets.id, id))
           .returning();
-        if (!row) return null;
 
         await tx.insert(auditLogs).values({
           actor: actor.fullName,
@@ -200,12 +225,12 @@ export async function posParkedRoutes(app: FastifyInstance) {
           entityId: row.id,
           detailsJson: { holdCode: row.holdCode },
         });
-        return row;
+        return { status: 200 as const, id: row.id };
       });
-      if (!cancelled) {
-        return reply.status(404).send({ error: "Active parked basket not found." });
+      if (outcome.status !== 200) {
+        return reply.status(outcome.status).send({ error: outcome.error });
       }
-      return { ok: true, id: cancelled.id };
+      return { ok: true, id: outcome.id };
     }
   );
 }

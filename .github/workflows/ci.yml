@@ -51,6 +51,8 @@ jobs:
       - run: pnpm --filter @supermarket/shared build
       - name: Run @supermarket/shared tests with coverage thresholds
         run: pnpm --filter @supermarket/shared test:coverage
+      - name: Run @supermarket/mcp-server gateway OAuth & security tests
+        run: pnpm --filter @supermarket/mcp-server test
       - name: Run @supermarket/web unit & React component tests with coverage
         run: pnpm --filter @supermarket/web test:coverage
 
@@ -134,6 +136,7 @@ jobs:
     env:
       DATABASE_URL: postgres://supermarket:supermarket_dev_password@localhost:5433/supermarket_os_e2e_ci
       AUTH_SECRET: ci-test-auth-secret-minimum-thirty-two-characters-long
+      FISCAL_SIGNING_SECRET: ci-test-fiscal-signing-secret-minimum-32-chars
       E2E_NODE_ENV: production
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -204,6 +207,7 @@ jobs:
           DATABASE_URL: postgres://supermarket:supermarket_dev_password@localhost:5433/supermarket_os
           STRESS_NODE_ENV: production
           AUTH_SECRET: ci-stress-secret-minimum-thirty-two-characters-long
+          FISCAL_SIGNING_SECRET: ci-stress-fiscal-secret-minimum-thirty-two-characters
         run: pnpm test:stress
       - name: Verify full PostgreSQL DR backup & isolated restore
         run: pnpm db:backup-verify

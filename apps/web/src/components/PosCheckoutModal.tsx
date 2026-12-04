@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import type { PaymentIntentDto, StoreSettingsDto } from "@supermarket/shared/dtos";
+import type {
+  PaymentIntentDto,
+  StoreSettingsDto,
+  StoredValueAccountType,
+  StoredValueStatus,
+} from "@supermarket/shared/dtos";
 import {
   convertFromSecondaryToPrimaryCents,
   convertToSecondaryCurrency,
@@ -25,6 +30,16 @@ import type { PosCustomer } from "./PosLoyaltyCard";
 import { QrCodeSvg } from "./QrCodeSvg";
 
 export type CheckoutTab = "qr" | "cash" | "other";
+
+interface CheckedStoredValueAccount {
+  id: string;
+  maskedCode: string;
+  accountType: StoredValueAccountType;
+  status: StoredValueStatus;
+  currentBalanceCents: number;
+  currencyCode: string;
+  expiresAt: string | null;
+}
 
 export function PosCheckoutModal({
   open,
@@ -75,6 +90,8 @@ export function PosCheckoutModal({
   // Card / Store Credit / Loyalty Points state
   const [otherAmountInput, setOtherAmountInput] = useState("");
   const [otherRefInput, setOtherRefInput] = useState("");
+  const [checkingCard, setCheckingCard] = useState(false);
+  const [checkedCard, setCheckedCard] = useState<CheckedStoredValueAccount | null>(null);
   const [confirmCloseSettled, setConfirmCloseSettled] = useState(false);
 
   const wasOpenRef = useRef(false);
@@ -175,6 +192,7 @@ export function PosCheckoutModal({
       setQrAmountInput(remStr);
       setOtherAmountInput(remStr);
       setOtherRefInput("");
+      setCheckedCard(null);
       onActiveQrChange(null);
     }
   }, [open, initialTab, grandTotalCents, storeSettings?.defaultQrRail, onActiveQrChange]);
@@ -424,6 +442,44 @@ export function PosCheckoutModal({
     ]);
   };
 
+  const handleCheckStoredValue = async () => {
+    if (checkingCard) return;
+    setError(null);
+    if (simulatedOffline) {
+      setError("Stored-value balance lookup requires live API connectivity.");
+      return;
+    }
+    const code = otherRefInput.trim();
+    if (code.length < 4) {
+      setError("Enter at least 4 characters of the gift card, store credit, or voucher code.");
+      return;
+    }
+    setCheckingCard(true);
+    try {
+      const res = await apiPost<{ account: CheckedStoredValueAccount }>(
+        "/api/stored-value/lookup",
+        { code }
+      );
+      setCheckedCard(res.account);
+      const usableCents =
+        res.account.status === "active"
+          ? Math.min(remainingCents, Math.max(0, res.account.currentBalanceCents))
+          : 0;
+      if (usableCents > 0) {
+        setOtherAmountInput((usableCents / 100).toFixed(2));
+      } else {
+        setError(
+          `Stored-value card ${res.account.maskedCode} is "${res.account.status}" with ${formatCurrency(res.account.currentBalanceCents, primaryCurrency)} available.`
+        );
+      }
+    } catch (err) {
+      setCheckedCard(null);
+      setError(err instanceof Error ? err.message : "Failed checking stored-value balance.");
+    } finally {
+      setCheckingCard(false);
+    }
+  };
+
   const handleApplyOther = (method: "card" | "store_credit" | "loyalty_points") => {
     setError(null);
     const parsed = Math.round((Number(otherAmountInput) || 0) * 100);
@@ -446,11 +502,19 @@ export function PosCheckoutModal({
       }
     }
     const trimmedRef = otherRefInput.trim();
+    if (method === "store_credit" && trimmedRef.length < 4) {
+      setError("Enter a valid gift card, store credit, or voucher code (4+ chars).");
+      return;
+    }
+    const resolvedMethod =
+      method === "store_credit" && checkedCard?.accountType === "paper_voucher"
+        ? "voucher"
+        : method;
     setLegs((prev) => [
       ...prev,
       {
         id: generateUuidV7(),
-        method,
+        method: resolvedMethod,
         amountCents: parsed,
         tenderedCents: parsed,
         changeCents: 0,
@@ -460,6 +524,7 @@ export function PosCheckoutModal({
     ]);
     if (method === "store_credit" && trimmedRef) {
       setOtherRefInput("");
+      setCheckedCard(null);
     }
   };
 
@@ -881,17 +946,58 @@ export function PosCheckoutModal({
               />
             </div>
             <div className="field">
-              <label htmlFor="split-other-ref-input">Voucher / Credit Ref (Required for Store Credit)</label>
-              <input
-                id="split-other-ref-input"
-                type="text"
-                className="input mono"
-                placeholder="e.g. VOUCH-2026-001"
-                value={otherRefInput}
-                onChange={(e) => setOtherRefInput(e.target.value)}
-              />
+              <label htmlFor="split-other-ref-input">Gift Card / Store Credit / Voucher Code</label>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  id="split-other-ref-input"
+                  type="text"
+                  className="input mono"
+                  style={{ flex: 1, minWidth: 0 }}
+                  placeholder="e.g. GC-XXXX-XXXX-XXXX"
+                  value={otherRefInput}
+                  onChange={(e) => {
+                    setOtherRefInput(e.target.value);
+                    setCheckedCard(null);
+                  }}
+                />
+                <button
+                  id="split-check-stored-value-btn"
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={checkingCard || simulatedOffline || otherRefInput.trim().length < 4}
+                  onClick={() => void handleCheckStoredValue()}
+                >
+                  {checkingCard ? "Checking..." : "Check Card Balance"}
+                </button>
+              </div>
             </div>
           </div>
+          {checkedCard && (
+            <div
+              id="split-stored-value-badge"
+              className={`banner ${checkedCard.status === "active" && checkedCard.currentBalanceCents > 0 ? "banner-green" : "banner-red"}`}
+              role="status"
+              style={{ marginBottom: 12 }}
+            >
+              <span>
+                <strong className="mono">{checkedCard.maskedCode}</strong> ·{" "}
+                {checkedCard.accountType.replace(/_/g, " ").toUpperCase()} ·{" "}
+                <span className="tag tag-neutral mono">{checkedCard.status}</span> · Balance:{" "}
+                <strong className="mono">
+                  {formatCurrency(checkedCard.currentBalanceCents, primaryCurrency)}
+                </strong>
+              </span>
+              {checkedCard.status === "active" && checkedCard.currentBalanceCents > 0 && (
+                <span className="mono" style={{ fontSize: 12 }}>
+                  Capped to{" "}
+                  {formatCurrency(
+                    Math.min(remainingCents, checkedCard.currentBalanceCents),
+                    primaryCurrency
+                  )}
+                </span>
+              )}
+            </div>
+          )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               id="split-add-card-btn"
@@ -946,7 +1052,9 @@ export function PosCheckoutModal({
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>
                     {leg.externalRef
-                      ? leg.externalRef
+                      ? leg.method === "store_credit" || leg.method === "voucher"
+                        ? `****-${leg.externalRef.replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase()}`
+                        : leg.externalRef
                       : leg.foreignAmount && secondaryCurrency
                         ? `${formatCurrency(leg.foreignAmount, secondaryCurrency)} @ ${leg.fxRateUsed}`
                         : leg.currencyCode ?? primaryCurrency}

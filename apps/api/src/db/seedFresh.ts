@@ -1,10 +1,12 @@
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { buildValidEan13 } from "@supermarket/shared";
 import {
   categories,
   db,
   departments,
   inventoryBatches,
+  inventoryLocations,
+  locationStockBalances,
   pool,
   productBarcodes,
   products,
@@ -13,6 +15,76 @@ import {
   stockBaselines,
   taxRates,
 } from "./index.js";
+
+const BASELINE_INVENTORY_LOCATIONS = [
+  {
+    code: "SALES_FLOOR",
+    name: "Main Sales Floor",
+    locationType: "sales_floor",
+    isPosSelling: true,
+    active: true,
+  },
+  {
+    code: "BACKROOM",
+    name: "Backroom Warehouse",
+    locationType: "backroom",
+    isPosSelling: false,
+    active: true,
+  },
+  {
+    code: "QUARANTINE",
+    name: "Quarantine & Damaged Hold",
+    locationType: "quarantine",
+    isPosSelling: false,
+    active: true,
+  },
+] as const;
+
+export async function ensureBaselineInventoryLocations(): Promise<{
+  salesFloorId: string;
+  backroomId: string;
+  quarantineId: string;
+}> {
+  for (const loc of BASELINE_INVENTORY_LOCATIONS) {
+    await db
+      .insert(inventoryLocations)
+      .values(loc)
+      .onConflictDoNothing({ target: inventoryLocations.code });
+  }
+  const rows = await db
+    .select({ id: inventoryLocations.id, code: inventoryLocations.code })
+    .from(inventoryLocations)
+    .where(inArray(inventoryLocations.code, ["SALES_FLOOR", "BACKROOM", "QUARANTINE"]));
+  const byCode = new Map(rows.map((r) => [r.code, r.id]));
+  const salesFloorId = byCode.get("SALES_FLOOR");
+  const backroomId = byCode.get("BACKROOM");
+  const quarantineId = byCode.get("QUARANTINE");
+  if (!salesFloorId || !backroomId || !quarantineId) {
+    throw new Error("Failed to resolve baseline inventory_locations (SALES_FLOOR, BACKROOM, QUARANTINE).");
+  }
+  return { salesFloorId, backroomId, quarantineId };
+}
+
+export function splitStockByLocation(
+  quantity: number,
+  aisleLocation?: string | null
+): { salesFloorQty: number; backroomQty: number } {
+  const safeQty = Math.max(0, Math.trunc(quantity));
+  if (safeQty === 0) {
+    return { salesFloorQty: 0, backroomQty: 0 };
+  }
+  if (aisleLocation && aisleLocation.toLowerCase().startsWith("backroom")) {
+    return { salesFloorQty: 0, backroomQty: safeQty };
+  }
+  if (safeQty <= 8) {
+    return { salesFloorQty: safeQty, backroomQty: 0 };
+  }
+  const salesFloorQty = Math.ceil(safeQty * 0.6);
+  return {
+    salesFloorQty,
+    backroomQty: safeQty - salesFloorQty,
+  };
+}
 
 function futureDateStr(daysFromNow: number): string {
   const d = new Date(Date.now() + daysFromNow * 86_400_000);
@@ -460,6 +532,9 @@ const FRESH_SKUS: FreshSkuSeed[] = [
 ];
 
 export async function seedFreshDepartmentsAndBom() {
+  // 0. Ensure baseline inventory_locations exist
+  const { salesFloorId, backroomId } = await ensureBaselineInventoryLocations();
+
   // 1. Ensure EU Reduced Food VAT (7%) exists
   let [reducedTax] = await db
     .select()
@@ -549,6 +624,30 @@ export async function seedFreshDepartmentsAndBom() {
         quantity: item.initialStockUnits,
       });
 
+      const { salesFloorQty, backroomQty } = splitStockByLocation(
+        item.initialStockUnits,
+        item.aisleLocation
+      );
+      await db
+        .insert(locationStockBalances)
+        .values([
+          {
+            locationId: salesFloorId,
+            productId: existing.id,
+            quantity: salesFloorQty,
+            minShelfUnits: 5,
+          },
+          {
+            locationId: backroomId,
+            productId: existing.id,
+            quantity: backroomQty,
+            minShelfUnits: 5,
+          },
+        ])
+        .onConflictDoNothing({
+          target: [locationStockBalances.locationId, locationStockBalances.productId],
+        });
+
       await db.insert(inventoryBatches).values({
         productId: existing.id,
         lotCode: `FRESH-${item.sku}`,
@@ -558,6 +657,40 @@ export async function seedFreshDepartmentsAndBom() {
         qtyRemaining: item.initialStockUnits,
         status: "active",
       });
+    } else {
+      const existingLocBal = await db
+        .select({ id: locationStockBalances.id })
+        .from(locationStockBalances)
+        .where(eq(locationStockBalances.productId, existing.id))
+        .limit(1);
+      if (existingLocBal.length === 0) {
+        const [baseline] = await db
+          .select({ quantity: stockBaselines.quantity })
+          .from(stockBaselines)
+          .where(eq(stockBaselines.productId, existing.id))
+          .limit(1);
+        const totalQty = baseline?.quantity ?? item.initialStockUnits;
+        const { salesFloorQty, backroomQty } = splitStockByLocation(totalQty, existing.aisleLocation);
+        await db
+          .insert(locationStockBalances)
+          .values([
+            {
+              locationId: salesFloorId,
+              productId: existing.id,
+              quantity: salesFloorQty,
+              minShelfUnits: 5,
+            },
+            {
+              locationId: backroomId,
+              productId: existing.id,
+              quantity: backroomQty,
+              minShelfUnits: 5,
+            },
+          ])
+          .onConflictDoNothing({
+            target: [locationStockBalances.locationId, locationStockBalances.productId],
+          });
+      }
     }
     prodIdBySku.set(item.sku, existing.id);
   }

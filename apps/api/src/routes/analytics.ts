@@ -35,10 +35,49 @@ import { createRateLimiter } from "../plugins/security.js";
 import { getOrCreateStoreSettings } from "../services/payments.js";
 
 const execFileAsync = promisify(execFile);
+const ANALYTICS_CACHE_TTL_MS = 15_000;
 let localRecomputeInFlight = false;
+
+function buildAnalyticsChildEnv(): NodeJS.ProcessEnv {
+  const allowKeys = [
+    "DATABASE_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "STORE_TIMEZONE",
+    "ANALYTICS_STATEMENT_TIMEOUT_MS",
+    "ANALYTICS_LOCK_TIMEOUT_MS",
+    "PATH",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+    "PYTHONUTF8",
+    "LC_ALL",
+    "LANG",
+    "TZ",
+  ];
+  const out: NodeJS.ProcessEnv = { PYTHONUTF8: "1" };
+  for (const key of allowKeys) {
+    const val = process.env[key];
+    if (val !== undefined) out[key] = val;
+  }
+  return out;
+}
 
 export async function analyticsRoutes(app: FastifyInstance) {
   const analyticsReadOnly = [requireRole(["owner", "manager", "accountant"])];
+  const overviewCache = new Map<number, { expiresAt: number; data: unknown }>();
+  let departmentsCache: { expiresAt: number; data: unknown } | null = null;
+  const clearAnalyticsCaches = () => {
+    overviewCache.clear();
+    departmentsCache = null;
+  };
   const recomputeLimiter = createRateLimiter({
     keyPrefix: "analytics_recompute",
     windowMs: 5 * 60_000,
@@ -57,6 +96,13 @@ export async function analyticsRoutes(app: FastifyInstance) {
     const days = Number.isFinite(rawDays)
       ? Math.min(90, Math.max(7, Math.trunc(rawDays)))
       : 30;
+
+    if (!env.isTest) {
+      const cached = overviewCache.get(days);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data;
+      }
+    }
 
     const settings = await getOrCreateStoreSettings();
     const storeTz = settings.storeTimezone || env.storeTimezone;
@@ -113,7 +159,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
             COALESCE(SUM(ROUND((ABS(sm.qty_delta)::numeric * sm.unit_cost_cents) / CASE WHEN p.unit_mode IN ('weight_g', 'volume_ml') THEN 1000.0 ELSE 1.0 END)), 0)::bigint AS shrink_cost_cents
           FROM stock_movements sm
           JOIN products p ON p.id = sm.product_id
-          WHERE sm.reason IN ('spoilage', 'damage', 'count_adj')
+          WHERE sm.reason IN ('spoilage', 'damage', 'count_adj', 'transfer_shrink')
             AND sm.qty_delta < 0
             AND sm.created_at >= now() - (${days} || ' days')::interval
         `),
@@ -146,7 +192,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
     );
     const catalog = skuCountRes.rows[0] as Record<string, string | number>;
 
-    return {
+    const responsePayload = {
       days,
       kpis: {
         receiptCount: receipts,
@@ -183,10 +229,17 @@ export async function analyticsRoutes(app: FastifyInstance) {
         totalCents: Number(r.total_cents),
       })),
     };
+    if (!env.isTest) {
+      overviewCache.set(days, { expiresAt: Date.now() + ANALYTICS_CACHE_TTL_MS, data: responsePayload });
+    }
+    return responsePayload;
   });
 
   // Department Profitability, GMROII & Stock Value (uses live unfolded stock)
   app.get("/api/analytics/departments", { preHandler: analyticsReadOnly }, async () => {
+    if (!env.isTest && departmentsCache && departmentsCache.expiresAt > Date.now()) {
+      return departmentsCache.data;
+    }
     const res = await db.execute(sql`
       WITH unfolded AS (
         SELECT product_id, COALESCE(SUM(qty_delta), 0)::int AS delta
@@ -236,7 +289,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
       ORDER BY net_sales_60d DESC
     `);
 
-    return {
+    const departmentsPayload = {
       departments: res.rows.map((r: Record<string, unknown>) => {
         const net = Number(r.net_sales_60d);
         const cogs = Number(r.cogs_60d);
@@ -260,6 +313,13 @@ export async function analyticsRoutes(app: FastifyInstance) {
         };
       }),
     };
+    if (!env.isTest) {
+      departmentsCache = {
+        expiresAt: Date.now() + ANALYTICS_CACHE_TTL_MS,
+        data: departmentsPayload,
+      };
+    }
+    return departmentsPayload;
   });
 
   // ABC-XYZ 3x3 Matrix + SKU Detail
@@ -677,6 +737,7 @@ export async function analyticsRoutes(app: FastifyInstance) {
             .from(analyticsShiftDiagnostics)
             .where(eq(analyticsShiftDiagnostics.id, "latest_60d"))
             .limit(1);
+          clearAnalyticsCaches();
           return {
             ok: Boolean(payload.ok ?? true),
             mode: "http_worker",
@@ -718,9 +779,11 @@ export async function analyticsRoutes(app: FastifyInstance) {
       try {
         const { stdout } = await execFileAsync(pyBin, [scriptPath], {
           cwd: repoRoot,
+          env: buildAnalyticsChildEnv(),
           timeout: 90_000,
         });
         req.log.info({ stdoutBytes: stdout.length }, "Local analytics recompute finished");
+        clearAnalyticsCaches();
         const [diag] = await db
           .select()
           .from(analyticsShiftDiagnostics)
@@ -733,6 +796,11 @@ export async function analyticsRoutes(app: FastifyInstance) {
           computedAt: diag?.computedAt ?? null,
         };
       } catch (err) {
+        if ((err as { code?: number | string })?.code === 2) {
+          return reply.status(409).send({
+            error: "An analytics recompute is already running across workers.",
+          });
+        }
         req.log.error({ err }, "Python analytics recompute failed");
         return reply.status(500).send({
           error: "Analytics worker recompute failed. Check server logs for details.",

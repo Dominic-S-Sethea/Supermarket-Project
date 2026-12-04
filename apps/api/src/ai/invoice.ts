@@ -1,9 +1,27 @@
 import { GoogleGenAI } from "@google/genai";
-import { computeEffectiveUnitCostCents } from "@supermarket/shared";
-import { eq, ilike, inArray, sql } from "drizzle-orm";
+import {
+  computeEffectiveUnitCostCents,
+  evaluateThreeWayMatch,
+  type ThreeWayMatchLineInput,
+  type ThreeWayMatchPoLineInput,
+  type ThreeWayMatchResult,
+  type UnitMode,
+} from "@supermarket/shared";
+import { and, eq, ilike, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { env } from "../config/env.js";
-import { db, productBarcodes, products, suppliers } from "../db/index.js";
+import {
+  db,
+  goodsReceipts,
+  grnLines,
+  productBarcodes,
+  products,
+  purchaseOrderLines,
+  purchaseOrders,
+  supplierInvoiceLines,
+  supplierInvoices,
+  suppliers,
+} from "../db/index.js";
 import { isGeminiConfigured, raceWithTimeoutAndAbort, sanitizeGeminiError } from "./copilot.js";
 import { semanticMatchDescriptionsBatch } from "./semantic.js";
 import { runCalibratedTriage, type CalibratedTriageResult } from "./triage.js";
@@ -31,6 +49,7 @@ export interface ParsedInvoiceInput {
   mimeType: string;
   base64Data?: string;
   textContent?: string;
+  poId?: string;
 }
 
 export interface ExtractedInvoiceLine {
@@ -45,10 +64,18 @@ export interface ExtractedInvoiceLine {
   matchedProductId: string | null;
   matchedSku: string | null;
   matchedName: string | null;
+  unitMode: UnitMode;
   currentAvgCostCents: number;
   effectiveUnitCostCents: number;
   costDeltaPct: number;
   matchConfidence: number;
+}
+
+export interface ThreeWayPreviewResult extends ThreeWayMatchResult {
+  poId: string;
+  poNumber: string;
+  supplierMismatch: boolean;
+  unmatchedLineCount: number;
 }
 
 export interface ParsedInvoiceResult {
@@ -61,6 +88,7 @@ export interface ParsedInvoiceResult {
   invoiceDate: string;
   lines: ExtractedInvoiceLine[];
   triage: CalibratedTriageResult;
+  threeWayPreview?: ThreeWayPreviewResult;
 }
 
 interface RawExtractedInvoice {
@@ -348,6 +376,7 @@ export async function parseSupplierInvoice(
             id: products.id,
             sku: products.sku,
             name: products.name,
+            unitMode: products.unitMode,
             avgCostCents: products.avgCostCents,
           })
           .from(productBarcodes)
@@ -360,6 +389,7 @@ export async function parseSupplierInvoice(
             id: products.id,
             sku: products.sku,
             name: products.name,
+            unitMode: products.unitMode,
             avgCostCents: products.avgCostCents,
           })
           .from(products)
@@ -385,6 +415,24 @@ export async function parseSupplierInvoice(
       ? await semanticMatchDescriptionsBatch(unmatchedDescs)
       : new Map();
 
+  const semProdIds = Array.from(
+    new Set(
+      Array.from(semMatchMap.values())
+        .map((m) => m.id)
+        .filter(Boolean)
+    )
+  );
+  const semProdModes =
+    semProdIds.length > 0
+      ? await db
+          .select({ id: products.id, unitMode: products.unitMode })
+          .from(products)
+          .where(inArray(products.id, semProdIds))
+      : [];
+  const semUnitModeMap = new Map(
+    semProdModes.map((p) => [p.id, (p.unitMode ?? "each") as UnitMode])
+  );
+
   const enrichedLines: ExtractedInvoiceLine[] = [];
   for (const l of rawLines) {
     const desc = (l.description ?? "").trim() || "Unknown Packaged Item";
@@ -398,16 +446,12 @@ export async function parseSupplierInvoice(
       Math.round(Number(l.invoiceLineTotalCents ?? 0) || 0)
     );
     const totalUnits = paidCases * caseQty + freeBonusCases * caseQty;
-    const effectiveCost = computeEffectiveUnitCostCents(
-      invoiceLineTotalCents,
-      paidCases * caseQty,
-      freeBonusCases * caseQty
-    );
 
     let matched: {
       id: string;
       sku: string;
       name: string;
+      unitMode: UnitMode;
       avgCostCents: number;
       confidence: number;
     } | null = null;
@@ -419,6 +463,7 @@ export async function parseSupplierInvoice(
           id: bcRow.id,
           sku: bcRow.sku,
           name: bcRow.name,
+          unitMode: (bcRow.unitMode ?? "each") as UnitMode,
           avgCostCents: bcRow.avgCostCents,
           confidence: 0.99,
         };
@@ -427,15 +472,35 @@ export async function parseSupplierInvoice(
 
     if (!matched && skuHint) {
       const skuRow = skuMatchMap.get(skuHint.toUpperCase());
-      if (skuRow) matched = { ...skuRow, confidence: 0.96 };
+      if (skuRow) {
+        matched = {
+          ...skuRow,
+          unitMode: (skuRow.unitMode ?? "each") as UnitMode,
+          confidence: 0.96,
+        };
+      }
     }
 
     if (!matched && desc) {
       const semHit = semMatchMap.get(desc);
       if (semHit) {
-        matched = semHit;
+        matched = {
+          ...semHit,
+          unitMode: semUnitModeMap.get(semHit.id) ?? "each",
+        };
       }
     }
+
+    const unitMode: UnitMode = matched?.unitMode ?? "each";
+    const effectiveCost =
+      totalUnits > 0
+        ? computeEffectiveUnitCostCents(
+            invoiceLineTotalCents,
+            paidCases * caseQty,
+            freeBonusCases * caseQty,
+            unitMode
+          )
+        : 0;
 
     const prevCost = matched?.avgCostCents ?? effectiveCost;
     const costDeltaPct =
@@ -458,6 +523,7 @@ export async function parseSupplierInvoice(
       matchedProductId: matched?.id ?? null,
       matchedSku: matched?.sku ?? null,
       matchedName: matched?.name ?? null,
+      unitMode,
       currentAvgCostCents: prevCost,
       effectiveUnitCostCents: effectiveCost,
       costDeltaPct,
@@ -471,6 +537,143 @@ export async function parseSupplierInvoice(
   );
   const unmatchedLines = enrichedLines.filter((l) => !l.matchedProductId).length;
   const totalBonusCases = enrichedLines.reduce((s, l) => s + l.freeBonusCases, 0);
+
+  let threeWayPreview: ThreeWayPreviewResult | undefined;
+  if (input.poId) {
+    const [poRow] = await db
+      .select({
+        id: purchaseOrders.id,
+        poNumber: purchaseOrders.poNumber,
+        supplierId: purchaseOrders.supplierId,
+      })
+      .from(purchaseOrders)
+      .where(eq(purchaseOrders.id, input.poId))
+      .limit(1);
+
+    if (poRow) {
+      if (!matchedSupplier) {
+        const [poSup] = await db
+          .select()
+          .from(suppliers)
+          .where(eq(suppliers.id, poRow.supplierId))
+          .limit(1);
+        if (poSup) {
+          matchedSupplier = poSup;
+        }
+      }
+      const supplierMismatch = Boolean(matchedSupplier && matchedSupplier.id !== poRow.supplierId);
+
+      const matchedPids = Array.from(
+        new Set(
+          enrichedLines
+            .map((l) => l.matchedProductId)
+            .filter((pid): pid is string => Boolean(pid))
+        )
+      );
+
+      const [poLineRows, grnAggRows, priorInvRows, matchedProdModes] = await Promise.all([
+        db
+          .select({
+            productId: purchaseOrderLines.productId,
+            caseQty: purchaseOrderLines.caseQty,
+            orderedCases: purchaseOrderLines.orderedCases,
+            unitCostCents: purchaseOrderLines.unitCostCents,
+            unitMode: products.unitMode,
+          })
+          .from(purchaseOrderLines)
+          .innerJoin(products, eq(purchaseOrderLines.productId, products.id))
+          .where(eq(purchaseOrderLines.poId, poRow.id)),
+        db
+          .select({
+            productId: grnLines.productId,
+            receivedUnits: sql<number>`coalesce(sum(${grnLines.paidCases} * ${grnLines.caseQty} + ${grnLines.looseUnits}), 0)::int`,
+          })
+          .from(grnLines)
+          .innerJoin(goodsReceipts, eq(grnLines.grnId, goodsReceipts.id))
+          .where(eq(goodsReceipts.poId, poRow.id))
+          .groupBy(grnLines.productId),
+        db
+          .select({
+            productId: supplierInvoiceLines.productId,
+            invoicedUnits: sql<number>`coalesce(sum(${supplierInvoiceLines.invoicedQtyUnits}), 0)::int`,
+          })
+          .from(supplierInvoiceLines)
+          .innerJoin(
+            supplierInvoices,
+            eq(supplierInvoiceLines.supplierInvoiceId, supplierInvoices.id)
+          )
+          .where(
+            and(
+              eq(supplierInvoices.poId, poRow.id),
+              ne(supplierInvoices.paymentStatus, "rejected")
+            )
+          )
+          .groupBy(supplierInvoiceLines.productId),
+        matchedPids.length > 0
+          ? db
+              .select({ id: products.id, unitMode: products.unitMode })
+              .from(products)
+              .where(inArray(products.id, matchedPids))
+          : Promise.resolve([]),
+      ]);
+
+      const grnMap = new Map(grnAggRows.map((r) => [r.productId, Number(r.receivedUnits ?? 0)]));
+      const priorMap = new Map(
+        priorInvRows.map((r) => [r.productId, Number(r.invoicedUnits ?? 0)])
+      );
+      const unitModeMap = new Map(
+        matchedProdModes.map((p) => [p.id, (p.unitMode ?? "each") as UnitMode])
+      );
+
+      const poLinesInput: ThreeWayMatchPoLineInput[] = poLineRows.map((pl) => ({
+        productId: pl.productId,
+        poOrderedUnits: pl.orderedCases * pl.caseQty,
+        poUnitCostCents: pl.unitCostCents,
+        grnReceivedUnits: grnMap.get(pl.productId) ?? 0,
+        priorInvoicedUnits: priorMap.get(pl.productId) ?? 0,
+        unitMode: (pl.unitMode ?? "each") as UnitMode,
+      }));
+
+      const previewLineInputs: ThreeWayMatchLineInput[] = [];
+      for (let i = 0; i < enrichedLines.length; i++) {
+        const l = enrichedLines[i];
+        if (!l.matchedProductId) continue;
+        const unitMode = unitModeMap.get(l.matchedProductId) ?? l.unitMode ?? "each";
+        const invoicedQtyUnits = l.paidCases * l.caseQty;
+        if (invoicedQtyUnits <= 0 && l.invoiceLineTotalCents <= 0) continue;
+        const invoicedUnitCostCents =
+          invoicedQtyUnits > 0
+            ? computeEffectiveUnitCostCents(l.invoiceLineTotalCents, invoicedQtyUnits, 0, unitMode)
+            : 0;
+        previewLineInputs.push({
+          lineIndex: i,
+          productId: l.matchedProductId,
+          sku: l.matchedSku ?? undefined,
+          productName: l.matchedName ?? l.description,
+          invoicedQtyUnits,
+          invoicedUnitCostCents,
+          lineTotalCents: l.invoiceLineTotalCents,
+          unitMode,
+        });
+      }
+
+      const totalBilledCents = enrichedLines.reduce((s, l) => s + l.invoiceLineTotalCents, 0);
+      const matchRes = evaluateThreeWayMatch({
+        hasPo: true,
+        totalBilledCents,
+        poLines: poLinesInput,
+        lines: previewLineInputs,
+      });
+
+      threeWayPreview = {
+        ...matchRes,
+        poId: poRow.id,
+        poNumber: poRow.poNumber,
+        supplierMismatch,
+        unmatchedLineCount: unmatchedLines,
+      };
+    }
+  }
 
   const triage = await runCalibratedTriage("invoice_discrepancy", {
     supplierName: matchedSupplier?.name ?? supHint,
@@ -493,5 +696,6 @@ export async function parseSupplierInvoice(
     invoiceDate: raw.invoiceDate ?? new Date().toISOString().slice(0, 10),
     lines: enrichedLines,
     triage,
+    ...(threeWayPreview ? { threeWayPreview } : {}),
   };
 }

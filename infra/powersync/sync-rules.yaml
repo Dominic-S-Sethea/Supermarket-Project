@@ -11,7 +11,7 @@ bucket_definitions:
       - SELECT id, name, rate_bp, is_inclusive FROM tax_rates
       - SELECT id, sku, name, brand, category_id, tax_rate_id, base_unit_label, unit_mode, plu_code, default_tare_grams, net_content_amount, net_content_unit, allergens_json, recalled, recall_reason, requires_age_check, track_expiry, expiry_alert_days, active FROM products WHERE active = true
       - SELECT id, product_id, barcode, pack_qty, pack_label, sell_price_cents, is_primary, is_orderable_case FROM product_barcodes
-      - SELECT id, name, promo_type, rules_json, priority, combinable, starts_at, ends_at, daypart_start_hour, daypart_end_hour, min_margin_guard_bp, active FROM promotions WHERE active = true
+      - SELECT id, name, promo_type, rules_json, priority, combinable, starts_at, ends_at, daypart_start_hour, daypart_end_hour, active FROM promotions WHERE active = true
       - SELECT id, code, store_name, legal_name, address, tax_id, primary_currency, secondary_currency, secondary_fx_rate, secondary_rounding_step, rail_fx_rates_json, store_timezone, receipt_header, receipt_footer, default_qr_rail, payment_provider, fiscal_provider, updated_at FROM store_settings
 
   store_stock:

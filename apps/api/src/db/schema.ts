@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -78,6 +79,8 @@ export const products = pgTable(
     requiresAgeCheck: boolean("requires_age_check").notNull().default(false),
     trackExpiry: boolean("track_expiry").notNull().default(true),
     expiryAlertDays: integer("expiry_alert_days").notNull().default(30),
+    reorderPointUnits: integer("reorder_point_units"),
+    targetStockUnits: integer("target_stock_units"),
     aisleLocation: text("aisle_location").notNull().default("A1"),
     active: boolean("active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
@@ -139,11 +142,15 @@ export const inventoryBatches = pgTable(
     qtyReceived: integer("qty_received").notNull(),
     qtyRemaining: integer("qty_remaining").notNull(),
     status: text("status").notNull().default("active"), // active | clearance | expired | depleted
+    locationId: uuid("location_id").references(() => inventoryLocations.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [
     index("idx_batches_product_expiry").on(t.productId, t.bestBeforeDate),
     index("idx_batches_expiry_status").on(t.bestBeforeDate, t.status),
+    index("idx_inventory_batches_location").on(t.locationId),
   ]
 );
 
@@ -157,9 +164,12 @@ export const stockMovements = pgTable(
     batchId: uuid("batch_id").references(() => inventoryBatches.id, {
       onDelete: "restrict",
     }),
+    locationId: uuid("location_id").references(() => inventoryLocations.id, {
+      onDelete: "set null",
+    }),
     qtyDelta: integer("qty_delta").notNull(),
     unitCostCents: bigint("unit_cost_cents", { mode: "number" }).notNull().default(0),
-    reason: text("reason").notNull(), // sale | refund | void | grn | bonus_grn | spoilage | damage | count_adj
+    reason: text("reason").notNull(), // sale | refund | void | grn | bonus_grn | spoilage | damage | count_adj | transfer_out | transfer_in | transfer_shrink
     refId: uuid("ref_id"),
     folded: boolean("folded").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -167,6 +177,7 @@ export const stockMovements = pgTable(
   (t) => [
     index("idx_stock_movements_product_folded").on(t.productId, t.folded),
     index("idx_stock_movements_batch").on(t.batchId),
+    index("idx_stock_movements_location").on(t.locationId),
     index("idx_stock_movements_ref").on(t.refId),
     index("idx_stock_movements_created").on(t.createdAt),
     index("idx_stock_movements_reason").on(t.reason),
@@ -247,6 +258,7 @@ export const purchaseOrderLines = pgTable(
     caseQty: integer("case_qty").notNull(),
     orderedCases: integer("ordered_cases").notNull(),
     receivedCases: integer("received_cases").notNull().default(0),
+    receivedUnits: integer("received_units").notNull().default(0),
     unitCostCents: bigint("unit_cost_cents", { mode: "number" }).notNull(),
     lineTotalCents: bigint("line_total_cents", { mode: "number" }).notNull(),
   },
@@ -265,6 +277,8 @@ export const goodsReceipts = pgTable(
       .notNull()
       .references(() => suppliers.id, { onDelete: "restrict" }),
     poId: uuid("po_id").references(() => purchaseOrders.id, { onDelete: "set null" }),
+    receiptMode: text("receipt_mode").notNull().default("invoiced"), // invoiced | blind_dock
+    deliveryNoteNumber: text("delivery_note_number"),
     invoiceNumber: text("invoice_number").notNull(),
     receivedBy: text("received_by").notNull(),
     totalInvoiceCents: bigint("total_invoice_cents", { mode: "number" }).notNull(),
@@ -291,6 +305,7 @@ export const grnLines = pgTable(
     caseQty: integer("case_qty").notNull(),
     paidCases: integer("paid_cases").notNull(),
     freeBonusCases: integer("free_bonus_cases").notNull().default(0),
+    looseUnits: integer("loose_units").notNull().default(0),
     baseUnitsReceived: integer("base_units_received").notNull(),
     invoiceLineTotalCents: bigint("invoice_line_total_cents", { mode: "number" }).notNull(),
     effectiveUnitCostCents: bigint("effective_unit_cost_cents", { mode: "number" }).notNull(),
@@ -1253,5 +1268,652 @@ export const parkedBaskets = pgTable(
     index("idx_parked_baskets_register").on(t.registerCode),
   ]
 );
+
+// ============================================================================
+// 13. MCP GATEWAY OAUTH 2.1 CLIENTS, PKCE CODES & ROTATING TOKENS
+// ============================================================================
+
+export const mcpOauthClients = pgTable("mcp_oauth_clients", {
+  clientId: text("client_id").primaryKey(),
+  clientName: text("client_name").notNull(),
+  redirectUrisJson: jsonb("redirect_uris_json").$type<string[]>().notNull(),
+  grantTypesJson: jsonb("grant_types_json").$type<string[]>().notNull(),
+  tokenEndpointAuthMethod: text("token_endpoint_auth_method").notNull().default("none"),
+  clientSecretHash: text("client_secret_hash"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const mcpOauthCodes = pgTable(
+  "mcp_oauth_codes",
+  {
+    codeHash: text("code_hash").primaryKey(),
+    clientId: text("client_id")
+      .notNull()
+      .references(() => mcpOauthClients.clientId, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    redirectUri: text("redirect_uri").notNull(),
+    codeChallenge: text("code_challenge").notNull(),
+    codeChallengeMethod: text("code_challenge_method").notNull().default("S256"),
+    scopesJson: jsonb("scopes_json").$type<string[]>().notNull(),
+    resource: text("resource").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("idx_mcp_oauth_codes_expires").on(t.expiresAt)]
+);
+
+export const mcpOauthTokens = pgTable(
+  "mcp_oauth_tokens",
+  {
+    jti: text("jti").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    tokenType: text("token_type").notNull(), // access | refresh
+    familyId: text("family_id").notNull(),
+    clientId: text("client_id")
+      .notNull()
+      .references(() => mcpOauthClients.clientId, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    scopesJson: jsonb("scopes_json").$type<string[]>().notNull(),
+    resource: text("resource").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    rotatedAt: timestamp("rotated_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_mcp_oauth_tokens_family").on(t.familyId),
+    index("idx_mcp_oauth_tokens_user").on(t.userId),
+    index("idx_mcp_oauth_tokens_expires").on(t.expiresAt),
+  ]
+);
+
+// ============================================================================
+// 14. ACCOUNTS PAYABLE (AP) 3-WAY INVOICE MATCHING & FINANCE PAYMENT GATE
+// ============================================================================
+
+export const supplierInvoices = pgTable(
+  "supplier_invoices",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    supplierId: uuid("supplier_id")
+      .notNull()
+      .references(() => suppliers.id, { onDelete: "restrict" }),
+    poId: uuid("po_id").references(() => purchaseOrders.id, { onDelete: "set null" }),
+    invoiceNumber: text("invoice_number").notNull(),
+    invoiceDate: date("invoice_date").notNull(),
+    dueDate: date("due_date"),
+    totalBilledCents: bigint("total_billed_cents", { mode: "number" }).notNull(),
+    creditNoteCents: bigint("credit_note_cents", { mode: "number" }).notNull().default(0),
+    approvedPayableCents: bigint("approved_payable_cents", { mode: "number" }).notNull(),
+    matchStatus: text("match_status").notNull().default("discrepancy_hold"), // pending | matched | discrepancy_hold | resolved_override
+    paymentStatus: text("payment_status").notNull().default("blocked_discrepancy"), // blocked_discrepancy | pending_review | approved_for_payment | paid | disputed | rejected
+    discrepancyCount: integer("discrepancy_count").notNull().default(0),
+    discrepancyExposureCents: bigint("discrepancy_exposure_cents", { mode: "number" })
+      .notNull()
+      .default(0),
+    enteredBy: text("entered_by").notNull(),
+    enteredByUserId: uuid("entered_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    approvedBy: text("approved_by"),
+    approvedByUserId: uuid("approved_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    paidBy: text("paid_by"),
+    paidByUserId: uuid("paid_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    paidAt: timestamp("paid_at", { withTimezone: true }),
+    paymentReference: text("payment_reference"),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_supplier_invoices_supplier_number").on(t.supplierId, t.invoiceNumber),
+    index("idx_supplier_invoices_supplier").on(t.supplierId),
+    index("idx_supplier_invoices_po").on(t.poId),
+    index("idx_supplier_invoices_payment_status").on(t.paymentStatus, t.createdAt),
+    index("idx_supplier_invoices_match_status").on(t.matchStatus),
+    index("idx_supplier_invoices_entered_by_user").on(t.enteredByUserId),
+  ]
+);
+
+export const supplierInvoiceLines = pgTable(
+  "supplier_invoice_lines",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    supplierInvoiceId: uuid("supplier_invoice_id")
+      .notNull()
+      .references(() => supplierInvoices.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "restrict" }),
+    poOrderedUnits: integer("po_ordered_units").notNull().default(0),
+    grnReceivedUnits: integer("grn_received_units").notNull().default(0),
+    priorInvoicedUnits: integer("prior_invoiced_units").notNull().default(0),
+    invoicedQtyUnits: integer("invoiced_qty_units").notNull(),
+    poUnitCostCents: bigint("po_unit_cost_cents", { mode: "number" }).notNull().default(0),
+    invoicedUnitCostCents: bigint("invoiced_unit_cost_cents", { mode: "number" }).notNull(),
+    lineTotalCents: bigint("line_total_cents", { mode: "number" }).notNull(),
+    lineMatchStatus: text("line_match_status").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_supplier_invoice_lines_invoice").on(t.supplierInvoiceId),
+    index("idx_supplier_invoice_lines_product").on(t.productId),
+  ]
+);
+
+export const supplierInvoiceDiscrepancies = pgTable(
+  "supplier_invoice_discrepancies",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    supplierInvoiceId: uuid("supplier_invoice_id")
+      .notNull()
+      .references(() => supplierInvoices.id, { onDelete: "cascade" }),
+    supplierInvoiceLineId: uuid("supplier_invoice_line_id").references(
+      () => supplierInvoiceLines.id,
+      { onDelete: "cascade" }
+    ),
+    productId: uuid("product_id").references(() => products.id, { onDelete: "restrict" }),
+    discrepancyType: text("discrepancy_type").notNull(),
+    severity: text("severity").notNull(),
+    status: text("status").notNull().default("open"),
+    exposureCents: bigint("exposure_cents", { mode: "number" }).notNull().default(0),
+    adjustmentCents: bigint("adjustment_cents", { mode: "number" }).notNull().default(0),
+    creditNoteNumber: text("credit_note_number"),
+    resolutionNote: text("resolution_note"),
+    message: text("message").notNull().default(""),
+    resolvedBy: text("resolved_by"),
+    resolvedByUserId: uuid("resolved_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_ap_discrepancies_invoice").on(t.supplierInvoiceId),
+    index("idx_ap_discrepancies_line").on(t.supplierInvoiceLineId),
+    index("idx_ap_discrepancies_product").on(t.productId),
+    index("idx_ap_discrepancies_status").on(t.status, t.severity),
+  ]
+);
+
+// ============================================================================
+// 15. TAMPER-EVIDENT POS FISCAL HASH CHAIN JOURNAL
+// ============================================================================
+
+export const fiscalJournalEntries = pgTable(
+  "fiscal_journal_entries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    registerCode: text("register_code").notNull(),
+    fiscalSeq: integer("fiscal_seq").notNull(),
+    saleId: uuid("sale_id")
+      .notNull()
+      .unique()
+      .references(() => sales.id, { onDelete: "restrict" }),
+    receiptNo: text("receipt_no").notNull(),
+    kind: text("kind").notNull(), // sale | refund | void
+    originalSaleId: uuid("original_sale_id").references(() => sales.id, { onDelete: "restrict" }),
+    subtotalCents: bigint("subtotal_cents", { mode: "number" }).notNull(),
+    discountCents: bigint("discount_cents", { mode: "number" }).notNull().default(0),
+    taxCents: bigint("tax_cents", { mode: "number" }).notNull().default(0),
+    totalCents: bigint("total_cents", { mode: "number" }).notNull(),
+    soldAt: timestamp("sold_at", { withTimezone: true }).notNull(),
+    storeTaxId: text("store_tax_id").notNull(),
+    prevEntryHash: text("prev_entry_hash").notNull(),
+    entryHash: text("entry_hash").notNull(),
+    fiscalSignature: text("fiscal_signature").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_fiscal_journal_register_seq").on(t.registerCode, t.fiscalSeq),
+    index("idx_fiscal_journal_created").on(t.createdAt),
+    index("idx_fiscal_journal_sold_at").on(t.soldAt),
+  ]
+);
+
+// ============================================================================
+// 16. STORED-VALUE GIFT CARDS, STORE CREDIT & VOUCHER LEDGER
+// ============================================================================
+
+export const storedValueAccounts = pgTable(
+  "stored_value_accounts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    codeHash: text("code_hash").notNull().unique(),
+    codeLast4: text("code_last4").notNull(),
+    accountType: text("account_type").notNull(), // gift_card | store_credit | paper_voucher
+    status: text("status").notNull().default("active"), // active | depleted | frozen | expired
+    currencyCode: text("currency_code").notNull().default("USD"),
+    initialBalanceCents: bigint("initial_balance_cents", { mode: "number" }).notNull(),
+    currentBalanceCents: bigint("current_balance_cents", { mode: "number" }).notNull(),
+    customerId: uuid("customer_id").references(() => customers.id, { onDelete: "set null" }),
+    issuedBy: text("issued_by").notNull(),
+    issuedByUserId: uuid("issued_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    issuedSaleId: uuid("issued_sale_id").references(() => sales.id, { onDelete: "restrict" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    note: text("note"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_stored_value_accounts_status").on(t.status),
+    index("idx_stored_value_accounts_customer").on(t.customerId),
+    index("idx_stored_value_accounts_type").on(t.accountType),
+  ]
+);
+
+export const storedValueLedger = pgTable(
+  "stored_value_ledger",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    accountId: uuid("account_id")
+      .notNull()
+      .references(() => storedValueAccounts.id, { onDelete: "cascade" }),
+    entryType: text("entry_type").notNull(), // issue | reload | redeem | refund_issue | void_reversal | expire | freeze
+    amountCents: bigint("amount_cents", { mode: "number" }).notNull(),
+    balanceAfterCents: bigint("balance_after_cents", { mode: "number" }).notNull(),
+    saleId: uuid("sale_id").references(() => sales.id, { onDelete: "restrict" }),
+    actor: text("actor").notNull(),
+    actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "restrict" }),
+    note: text("note"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_stored_value_ledger_account").on(t.accountId, t.createdAt),
+    index("idx_stored_value_ledger_sale").on(t.saleId),
+  ]
+);
+
+// ============================================================================
+// 17. MULTI-LOCATION STOCK BALANCES & IN-TRANSIT TRANSFER DISCREPANCY GATE
+// ============================================================================
+
+export const inventoryLocations = pgTable("inventory_locations", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+  locationType: text("location_type").notNull(), // sales_floor | backroom | quarantine | warehouse
+  isPosSelling: boolean("is_pos_selling").notNull().default(false),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const locationStockBalances = pgTable(
+  "location_stock_balances",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => inventoryLocations.id, { onDelete: "restrict" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    quantity: integer("quantity").notNull().default(0),
+    minShelfUnits: integer("min_shelf_units").notNull().default(5),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_location_stock_balance").on(t.locationId, t.productId),
+    index("idx_location_stock_balances_product").on(t.productId),
+  ]
+);
+
+export const stockTransfers = pgTable(
+  "stock_transfers",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    transferNumber: text("transfer_number").notNull().unique(),
+    sourceLocationId: uuid("source_location_id")
+      .notNull()
+      .references(() => inventoryLocations.id, { onDelete: "restrict" }),
+    destinationLocationId: uuid("destination_location_id")
+      .notNull()
+      .references(() => inventoryLocations.id, { onDelete: "restrict" }),
+    status: text("status").notNull().default("draft"), // draft | dispatched | partially_received | discrepancy_hold | closed | cancelled
+    discrepancyCount: integer("discrepancy_count").notNull().default(0),
+    shrinkExposureCents: bigint("shrink_exposure_cents", { mode: "number" }).notNull().default(0),
+    notes: text("notes"),
+    createdBy: text("created_by").notNull(),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    dispatchedBy: text("dispatched_by"),
+    dispatchedByUserId: uuid("dispatched_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
+    receivedBy: text("received_by"),
+    receivedByUserId: uuid("received_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    receivedAt: timestamp("received_at", { withTimezone: true }),
+    closedBy: text("closed_by"),
+    closedByUserId: uuid("closed_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_stock_transfers_status").on(t.status, t.createdAt),
+    index("idx_stock_transfers_source").on(t.sourceLocationId),
+    index("idx_stock_transfers_destination").on(t.destinationLocationId),
+  ]
+);
+
+export const stockTransferLines = pgTable(
+  "stock_transfer_lines",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    transferId: uuid("transfer_id")
+      .notNull()
+      .references(() => stockTransfers.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "restrict" }),
+    requestedUnits: integer("requested_units").notNull(),
+    dispatchedUnits: integer("dispatched_units").notNull().default(0),
+    receivedUnits: integer("received_units").notNull().default(0),
+    damagedUnits: integer("damaged_units").notNull().default(0),
+    unitCostCents: bigint("unit_cost_cents", { mode: "number" }).notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_stock_transfer_lines_transfer_product").on(t.transferId, t.productId),
+    index("idx_stock_transfer_lines_transfer").on(t.transferId),
+    index("idx_stock_transfer_lines_product").on(t.productId),
+  ]
+);
+
+export const stockTransferDiscrepancies = pgTable(
+  "stock_transfer_discrepancies",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    transferId: uuid("transfer_id")
+      .notNull()
+      .references(() => stockTransfers.id, { onDelete: "cascade" }),
+    transferLineId: uuid("transfer_line_id").references(() => stockTransferLines.id, {
+      onDelete: "cascade",
+    }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "restrict" }),
+    discrepancyType: text("discrepancy_type").notNull(), // short_in_transit | over_received_in_transit | damaged_in_transit
+    varianceUnits: integer("variance_units").notNull(),
+    unitCostCents: bigint("unit_cost_cents", { mode: "number" }).notNull().default(0),
+    exposureCents: bigint("exposure_cents", { mode: "number" }).notNull().default(0),
+    status: text("status").notNull().default("open"), // open | found_and_received | written_off_transit_shrink | recounted
+    message: text("message").notNull().default(""),
+    resolutionNote: text("resolution_note"),
+    resolvedBy: text("resolved_by"),
+    resolvedByUserId: uuid("resolved_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_stock_transfer_discrepancies_transfer").on(t.transferId),
+    index("idx_stock_transfer_discrepancies_product").on(t.productId),
+    index("idx_stock_transfer_discrepancies_status").on(t.status),
+  ]
+);
+
+// ============================================================================
+// 18. UI PREFERENCES, USER FEEDBACK & AI VISUAL EDITOR OVERRIDES
+// ============================================================================
+
+export const userUiPreferences = pgTable(
+  "user_ui_preferences",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    prefKey: text("pref_key").notNull(),
+    payloadJson: jsonb("payload_json").$type<Record<string, unknown>>().notNull().default({}),
+    isLocked: boolean("is_locked").notNull().default(false),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.prefKey] })]
+);
+
+export const userFeedback = pgTable(
+  "user_feedback",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    authorName: text("author_name").notNull(),
+    authorRole: text("author_role").notNull(),
+    title: text("title").notNull(),
+    prompt: text("prompt").notNull(),
+    category: text("category").notNull().default("opinion"),
+    priority: text("priority").notNull().default("normal"),
+    status: text("status").notNull().default("open"),
+    sourceView: text("source_view"),
+    departmentScope: text("department_scope"),
+    viewport: text("viewport"),
+    triageNote: text("triage_note"),
+    triagedByUserId: uuid("triaged_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    clientMetaJson: jsonb("client_meta_json").$type<Record<string, unknown> | null>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_user_feedback_status_created").on(t.status, t.createdAt),
+    index("idx_user_feedback_user_created").on(t.userId, t.createdAt),
+  ]
+);
+
+export const uiVisualOverrides = pgTable("ui_visual_overrides", {
+  componentId: text("component_id").primaryKey(),
+  revisionId: uuid("revision_id").notNull(),
+  revisionNumber: integer("revision_number").notNull(),
+  propsJson: jsonb("props_json").$type<Record<string, string | number | boolean>>().notNull(),
+  updatedByUserId: uuid("updated_by_user_id").references(() => users.id, {
+    onDelete: "set null",
+  }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const uiVisualProposals = pgTable(
+  "ui_visual_proposals",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sessionId: uuid("session_id").notNull(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    componentId: text("component_id").notNull(),
+    route: text("route").notNull(),
+    scope: text("scope").notNull(),
+    prompt: text("prompt").notNull(),
+    annotationsJson: jsonb("annotations_json").$type<unknown[] | null>(),
+    sourceProvider: text("source_provider").notNull(),
+    editType: text("edit_type").notNull(),
+    summary: text("summary").notNull(),
+    beforePropsJson: jsonb("before_props_json").$type<Record<string, string | number | boolean> | null>(),
+    afterPropsJson: jsonb("after_props_json").$type<Record<string, string | number | boolean> | null>(),
+    operationsJson: jsonb("operations_json").$type<unknown[] | null>(),
+    warningsJson: jsonb("warnings_json").$type<string[] | null>(),
+    baseRevision: integer("base_revision").notNull(),
+    status: text("status").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_ui_visual_proposals_component").on(t.componentId, t.createdAt),
+    index("idx_ui_visual_proposals_session").on(t.sessionId),
+  ]
+);
+
+export const uiVisualRevisions = pgTable(
+  "ui_visual_revisions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    componentId: text("component_id").notNull(),
+    revisionNumber: integer("revision_number").notNull(),
+    proposalId: uuid("proposal_id"),
+    propsJson: jsonb("props_json").$type<Record<string, string | number | boolean>>().notNull(),
+    summary: text("summary").notNull(),
+    isActive: boolean("is_active").notNull().default(false),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_ui_visual_revisions_comp_rev").on(t.componentId, t.revisionNumber),
+    index("idx_ui_visual_revisions_comp_active").on(t.componentId, t.isActive),
+  ]
+);
+
+// ============================================================================
+// 19. LIVE EXTERNAL POS CONNECTORS & REAL-TIME LOW-STOCK AUTO-ALERT ENGINE
+// ============================================================================
+
+export const posConnectors = pgTable(
+  "pos_connectors",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    name: text("name").notNull(),
+    code: text("code").notNull().unique(),
+    provider: text("provider").notNull(), // generic_webhook | loyverse | square | odoo_pos | custom_rest
+    status: text("status").notNull().default("active"), // active | paused | revoked
+    apiKeyHash: text("api_key_hash").notNull().unique(),
+    apiKeyPrefix: text("api_key_prefix").notNull(),
+    locationId: uuid("location_id").references(() => inventoryLocations.id, {
+      onDelete: "set null",
+    }),
+    lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
+    lastSaleAt: timestamp("last_sale_at", { withTimezone: true }),
+    totalEventsIngested: bigint("total_events_ingested", { mode: "number" })
+      .notNull()
+      .default(0),
+    failedEventsCount: bigint("failed_events_count", { mode: "number" })
+      .notNull()
+      .default(0),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("idx_pos_connectors_status").on(t.status, t.updatedAt)]
+);
+
+export const posSyncEvents = pgTable(
+  "pos_sync_events",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    connectorId: uuid("connector_id")
+      .notNull()
+      .references(() => posConnectors.id, { onDelete: "cascade" }),
+    externalReceiptId: text("external_receipt_id").notNull(),
+    eventType: text("event_type").notNull(), // sale | refund | void
+    registerCode: text("register_code").notNull(),
+    status: text("status").notNull(), // processed | duplicate | dead_letter | failed
+    linesCount: integer("lines_count").notNull(),
+    totalUnitsDelta: integer("total_units_delta").notNull(),
+    lowStockAlertsTriggered: integer("low_stock_alerts_triggered").notNull().default(0),
+    payloadJson: jsonb("payload_json").$type<Record<string, unknown> | null>(),
+    errorMessage: text("error_message"),
+    processedAt: timestamp("processed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_pos_sync_events_connector_receipt").on(
+      t.connectorId,
+      t.externalReceiptId
+    ),
+    index("idx_pos_sync_events_connector_created").on(t.connectorId, t.createdAt),
+  ]
+);
+
+export const lowStockAlerts = pgTable(
+  "low_stock_alerts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    supplierId: uuid("supplier_id").references(() => suppliers.id, {
+      onDelete: "set null",
+    }),
+    linkedPoId: uuid("linked_po_id").references(() => purchaseOrders.id, {
+      onDelete: "set null",
+    }),
+    severity: text("severity").notNull(), // out_of_stock | critical | low
+    status: text("status").notNull().default("open"), // open | acknowledged | po_created | resolved | snoozed
+    currentStockUnits: integer("current_stock_units").notNull(),
+    reorderPointUnits: integer("reorder_point_units").notNull(),
+    suggestedOrderCases: integer("suggested_order_cases").notNull().default(1),
+    estimatedOrderCostCents: bigint("estimated_order_cost_cents", { mode: "number" })
+      .notNull()
+      .default(0),
+    triggerSource: text("trigger_source").notNull(), // pos_sale | external_pos | manual_scan | cycle_count | transfer
+    triggerRef: text("trigger_ref"),
+    acknowledgedBy: text("acknowledged_by"),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_low_stock_alerts_status_severity").on(t.status, t.severity, t.updatedAt),
+    index("idx_low_stock_alerts_supplier").on(t.supplierId, t.status),
+  ]
+);
+
+// ============================================================================
+// 20. PRIVACY-FIRST PRODUCT UX TELEMETRY & FRICTION ANALYTICS
+// ============================================================================
+
+export const uxTelemetryEvents = pgTable(
+  "ux_telemetry_events",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sessionKey: text("session_key").notNull(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    userRole: text("user_role").notNull(),
+    eventType: text("event_type").notNull(),
+    featureKey: text("feature_key").notNull(),
+    viewKey: text("view_key").notNull(),
+    subTab: text("sub_tab"),
+    targetId: text("target_id"),
+    targetLabel: text("target_label"),
+    durationMs: integer("duration_ms"),
+    statusCode: integer("status_code"),
+    errorCode: text("error_code"),
+    viewportClass: text("viewport_class").notNull().default("desktop"),
+    themeId: text("theme_id"),
+    metadataJson: jsonb("metadata_json").$type<Record<
+      string,
+      string | number | boolean | null
+    > | null>(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_ux_telemetry_occurred").on(t.occurredAt),
+    index("idx_ux_telemetry_feature_time").on(t.featureKey, t.occurredAt),
+    index("idx_ux_telemetry_event_type_time").on(t.eventType, t.occurredAt),
+    index("idx_ux_telemetry_role_time").on(t.userRole, t.occurredAt),
+    index("idx_ux_telemetry_user_time").on(t.userId, t.occurredAt),
+  ]
+);
+
+
 
 

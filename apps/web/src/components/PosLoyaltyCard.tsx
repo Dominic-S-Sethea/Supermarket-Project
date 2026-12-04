@@ -55,14 +55,13 @@ export function PosLoyaltyCard({
 }) {
   return (
     <div
+      className="pos-loyalty-card"
       style={{
         border: "1px solid var(--border-hairline)",
         borderRadius: "var(--radius-md)",
-        padding: "10px 11px",
         background: "var(--bg-subtle)",
         display: "flex",
         flexDirection: "column",
-        gap: 8,
       }}
     >
       {attachedCustomer ? (

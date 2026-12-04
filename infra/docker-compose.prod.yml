@@ -48,6 +48,7 @@ services:
     environment:
       NODE_ENV: production
       AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET (>= 32 chars) in .env}
+      FISCAL_SIGNING_SECRET: ${FISCAL_SIGNING_SECRET:?Set FISCAL_SIGNING_SECRET (>= 32 chars) in .env}
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: ${POSTGRES_USER:-supermarket}
@@ -120,6 +121,7 @@ services:
       PGDATABASE: ${POSTGRES_DB:-supermarket_os}
       AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET (>= 32 chars) in .env}
       AUTH_SECRET_PREVIOUS: ${AUTH_SECRET_PREVIOUS:-}
+      FISCAL_SIGNING_SECRET: ${FISCAL_SIGNING_SECRET:?Set FISCAL_SIGNING_SECRET (>= 32 chars) in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
       TRUST_PROXY: ${TRUST_PROXY:-1}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
@@ -142,6 +144,9 @@ services:
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set PAYMENT_WEBHOOK_SECRET in .env}
       ENABLE_SANDBOX_PAYMENT_SIMULATION: ${ENABLE_SANDBOX_PAYMENT_SIMULATION:-false}
       ENABLE_OPENAPI_DOCS: ${ENABLE_OPENAPI_DOCS:-false}
+      MCP_GATEWAY_SECRET: ${MCP_GATEWAY_SECRET:-}
+      MCP_PROPOSAL_TOOLS_ENABLED: ${MCP_PROPOSAL_TOOLS_ENABLED:-false}
+      MCP_LP_TOOLS_ENABLED: ${MCP_LP_TOOLS_ENABLED:-false}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}
       PG_STATEMENT_TIMEOUT_MS: ${PG_STATEMENT_TIMEOUT_MS:-15000}
     healthcheck:
@@ -174,6 +179,57 @@ services:
         condition: service_healthy
     ports:
       - "${WEB_PORT:-8080}:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  mcp:
+    profiles: ["mcp"]
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.mcp
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MCP_ENABLED: ${MCP_ENABLED:-false}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8788
+      MCP_PUBLIC_ORIGIN: ${MCP_PUBLIC_ORIGIN:-https://localhost:8788}
+      SMOS_API_URL: http://api:4000
+      MCP_GATEWAY_SECRET: ${MCP_GATEWAY_SECRET:?Set MCP_GATEWAY_SECRET (>= 32 chars) in .env when running --profile mcp}
+      MCP_READ_TOOLS_ENABLED: ${MCP_READ_TOOLS_ENABLED:-true}
+      MCP_LP_TOOLS_ENABLED: ${MCP_LP_TOOLS_ENABLED:-false}
+      MCP_PROPOSAL_TOOLS_ENABLED: ${MCP_PROPOSAL_TOOLS_ENABLED:-false}
+      MCP_WRITE_TOOLS_ENABLED: ${MCP_WRITE_TOOLS_ENABLED:-false}
+      MCP_TRUST_PROXY: ${MCP_TRUST_PROXY:-1}
+      MCP_ALLOW_TRYCLOUDFLARE: ${MCP_ALLOW_TRYCLOUDFLARE:-false}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-supermarket}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-supermarket_os}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8788/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     deploy:
       resources:
         limits:

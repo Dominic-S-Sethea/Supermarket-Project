@@ -77,6 +77,8 @@ jobs:
         run: docker build -f infra/Dockerfile.web -t supermarket-os-web:ci .
       - name: Build Python Analytics worker image
         run: docker build -f infra/Dockerfile.analytics -t supermarket-os-analytics:ci .
+      - name: Build MCP Gateway production image
+        run: docker build -f infra/Dockerfile.mcp -t supermarket-os-mcp:ci .
       - name: Trivy scan API image (CRITICAL/HIGH)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -97,6 +99,14 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: supermarket-os-analytics:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: 1
+      - name: Trivy scan MCP Gateway image (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: supermarket-os-mcp:ci
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true

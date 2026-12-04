@@ -3,10 +3,12 @@ import type { UserRole } from "@supermarket/shared/dtos";
 import { formatMoney } from "@supermarket/shared/money";
 import {
   Activity,
+  BarChart3,
   Download,
   ExternalLink,
   KeyRound,
   Lock,
+  Radio,
   Receipt,
   RefreshCw,
   Search,
@@ -23,6 +25,15 @@ import { readQueryParam, syncQueryParam } from "../lib/urlSync";
 
 const StoreSettingsTab = lazy(() =>
   import("../components/StoreSettingsTab").then((m) => ({ default: m.StoreSettingsTab }))
+);
+const FiscalJournalTab = lazy(() =>
+  import("../components/FiscalJournalTab").then((m) => ({ default: m.FiscalJournalTab }))
+);
+const PosConnectorsTab = lazy(() =>
+  import("../components/PosConnectorsTab").then((m) => ({ default: m.PosConnectorsTab }))
+);
+const UxTelemetryTab = lazy(() =>
+  import("../components/UxTelemetryTab").then((m) => ({ default: m.UxTelemetryTab }))
 );
 
 interface StaffUserRow {
@@ -105,7 +116,16 @@ interface PipelineRunRow {
   dqChecksJson: PipelineDqCheck[];
 }
 
-type AdminSubTab = "audit" | "reconciliation" | "pipeline" | "users" | "settings" | "security";
+type AdminSubTab =
+  | "audit"
+  | "fiscal"
+  | "pos-connectors"
+  | "ux-telemetry"
+  | "reconciliation"
+  | "pipeline"
+  | "users"
+  | "settings"
+  | "security";
 
 const EXPORT_CARDS: {
   title: string;
@@ -158,9 +178,9 @@ export function AdminAuditView({
   const canManageSettings = userRole === "owner" || userRole === "manager";
   const allowedSubTabs: AdminSubTab[] = useMemo(() => {
     const tabs: AdminSubTab[] = [];
-    if (isOwner) tabs.push("users");
+    if (isOwner) tabs.push("users", "ux-telemetry");
     if (canManageSettings) tabs.push("settings");
-    tabs.push("audit", "reconciliation", "pipeline", "security");
+    tabs.push("audit", "fiscal", "pos-connectors", "reconciliation", "pipeline", "security");
     return tabs;
   }, [isOwner, canManageSettings]);
   const resolveSubTab = (): AdminSubTab => {
@@ -487,6 +507,40 @@ export function AdminAuditView({
                   </>
                 ),
               },
+              {
+                id: "fiscal" as const,
+                elementId: "admin-subtab-fiscal",
+                panelId: "admin-panel-fiscal",
+                label: (
+                  <>
+                    <Lock size={14} aria-hidden="true" /> Fiscal Hash Chain
+                  </>
+                ),
+              },
+              {
+                id: "pos-connectors" as const,
+                elementId: "admin-subtab-pos-connectors",
+                panelId: "admin-panel-pos-connectors",
+                label: (
+                  <>
+                    <Radio size={14} aria-hidden="true" /> POS Connectors
+                  </>
+                ),
+              },
+              ...(isOwner
+                ? [
+                    {
+                      id: "ux-telemetry" as const,
+                      elementId: "admin-subtab-ux-telemetry",
+                      panelId: "admin-panel-ux-telemetry",
+                      label: (
+                        <>
+                          <BarChart3 size={14} aria-hidden="true" /> UX Behavior &amp; Friction
+                        </>
+                      ),
+                    },
+                  ]
+                : []),
               {
                 id: "reconciliation" as const,
                 elementId: "admin-subtab-reconciliation",
@@ -1277,6 +1331,44 @@ export function AdminAuditView({
             </button>
           </form>
         </section>
+      )}
+
+      {subTab === "fiscal" && (
+        <Suspense fallback={<div className="panel">Loading Fiscal Hash Chain...</div>}>
+          <FiscalJournalTab
+            onFeedback={(msg) => {
+              setErrorMsg(null);
+              setFeedback(msg);
+            }}
+            onError={(msg) => setErrorMsg(msg)}
+          />
+        </Suspense>
+      )}
+
+      {subTab === "pos-connectors" && (
+        <Suspense fallback={<div className="panel">Loading POS Connectors console...</div>}>
+          <PosConnectorsTab
+            userRole={userRole}
+            onFeedback={(msg) => {
+              setErrorMsg(null);
+              setFeedback(msg);
+            }}
+            onError={(msg) => setErrorMsg(msg)}
+          />
+        </Suspense>
+      )}
+
+      {subTab === "ux-telemetry" && isOwner && (
+        <Suspense fallback={<div className="panel">Loading UX Behavior &amp; Friction analytics...</div>}>
+          <UxTelemetryTab
+            userRole={userRole}
+            onFeedback={(msg) => {
+              setErrorMsg(null);
+              setFeedback(msg);
+            }}
+            onError={(msg) => setErrorMsg(msg)}
+          />
+        </Suspense>
       )}
 
       {subTab === "settings" && canManageSettings && (

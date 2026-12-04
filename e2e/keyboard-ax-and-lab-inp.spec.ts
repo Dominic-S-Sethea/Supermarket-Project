@@ -346,7 +346,7 @@ test.describe("Manual-Equivalent Verification: Keyboard-Only, Chromium AX Tree &
     const tablist = opsAx.find((n) => n.role?.value === "tablist");
     expect(tablist).toBeTruthy();
     const tabs = opsAx.filter((n) => n.role?.value === "tab");
-    expect(tabs.length).toBe(6);
+    expect(tabs.length).toBe(9);
     const selectedTabs = tabs.filter(
       (t) => t.properties?.find((p) => p.name === "selected")?.value.value === true
     );

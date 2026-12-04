@@ -1,0 +1,63 @@
+.ai-drawer.pm-copilot-glass {
+  background: var(--bg-surface, var(--pm-surface-primary-bg, var(--pm-glass-strong)));
+  border-left: 1px solid var(--pm-border-strong, var(--border-hairline));
+  color: var(--pm-text, var(--ink-primary));
+}
+
+html[data-pm-theme][data-pm-glass="ultra"]:not([data-pos-active="true"]):not([data-pm-motion="reduced"]):not([data-pm-theme="brutalism"]):not([data-pm-theme="neumorphism"]) .ai-drawer.pm-copilot-glass {
+  background: var(--pm-surface-primary-bg, var(--pm-glass-strong, var(--bg-surface)));
+  backdrop-filter: blur(var(--pm-glass-blur, 24px)) saturate(var(--pm-glass-saturate, 150%));
+  -webkit-backdrop-filter: blur(var(--pm-glass-blur, 24px)) saturate(var(--pm-glass-saturate, 150%));
+  box-shadow: -24px 0 60px rgba(0, 0, 0, 0.36), inset 1px 0 0 rgba(255, 255, 255, 0.1);
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-reduced-motion: reduce) {
+  html[data-pm-theme] .ai-drawer.pm-copilot-glass {
+    background: var(--bg-surface, var(--pm-canvas));
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+.ai-copilot-hero-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 12px;
+  border: 1px solid var(--pm-border-strong, var(--accent-primary-border));
+  background: var(--pm-surface-sub-bg, var(--accent-primary-soft));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.ai-drawer.pm-copilot-glass .ai-bubble.user {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--pm-accent, var(--accent-primary)) 20%, var(--pm-surface-primary-bg, var(--bg-surface))),
+    color-mix(in srgb, var(--pm-accent, var(--accent-primary)) 10%, var(--pm-surface-sub-bg, var(--bg-inset)))
+  );
+  border-color: color-mix(in srgb, var(--pm-accent, var(--accent-primary)) 55%, var(--pm-border, var(--border-hairline)));
+  color: var(--pm-text, var(--ink-primary));
+}
+
+.ai-drawer.pm-copilot-glass .ai-bubble.assistant {
+  background: var(--pm-surface-sub-bg, var(--pm-subcard-gradient, var(--bg-inset)));
+  border-color: var(--pm-border, var(--border-hairline));
+  color: var(--pm-text, var(--ink-primary));
+}
+
+.ai-copilot-streaming-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.ai-drawer.pm-copilot-glass .ai-action-card {
+  background: var(--pm-surface-sub-bg, var(--ai-action-bg));
+  border-color: var(--accent-amber-border);
+}

@@ -1,3 +1,5 @@
+import { sanitizeTelemetryIdentifier, trackUxEvent } from "./uxTracker";
+
 export interface ClientErrorEvent {
   scope: string;
   message: string;
@@ -56,6 +58,17 @@ export function reportClientError(
     }
   } else if (typeof console !== "undefined" && typeof console.error === "function") {
     console.error(`[SupermarketOS:${scope}]`, err, componentStack ?? "");
+  }
+
+  try {
+    trackUxEvent({
+      eventType: "ui_error",
+      targetId: sanitizeTelemetryIdentifier(scope, 60) ?? "error_boundary",
+      targetLabel: sanitizeTelemetryIdentifier(scope, 60) ?? "Error Boundary",
+      errorCode: "client_exception",
+    });
+  } catch {
+    // never allow UX tracker failure to disrupt error boundary handling
   }
 
   return event;

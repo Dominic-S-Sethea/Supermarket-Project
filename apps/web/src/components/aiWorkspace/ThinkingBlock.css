@@ -1,0 +1,54 @@
+.pm-chat-thinking {
+  border-radius: 12px;
+  border: 1px solid var(--pm-border, var(--border-hairline, rgba(215, 231, 255, 0.16)));
+  background: var(--pm-glass-soft, var(--bg-subtle, rgba(255, 255, 255, 0.04)));
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.pm-chat-thinking.is-active {
+  border-color: color-mix(in srgb, var(--pm-accent, var(--accent-primary, #54c8ff)) 48%, var(--pm-border, var(--border-hairline, rgba(215, 231, 255, 0.2))));
+}
+
+.pm-chat-thinking > button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--pm-text-secondary, var(--ink-secondary, #cbd5e1));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.pm-chat-thinking > button:hover {
+  color: var(--pm-text, var(--ink-primary, #f8fafc));
+}
+
+.pm-ws-thinking-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pm-ws-thinking-chevron {
+  flex: none;
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.pm-ws-thinking-body {
+  padding: 0 12px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--pm-text-muted, var(--ink-muted, #94a3b8));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

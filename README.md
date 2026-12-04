@@ -6,6 +6,7 @@ End-to-end management, offline-first POS checkout, FEFO inventory & receiving, a
 
 - [`packages/shared`](packages/shared) — Integer minor-unit currency/tax math, GS1 EAN-13/UPC-A/ITF-14 barcode validator, RFC 9562 UUIDv7 generator, and deterministic **Promotion & Multi-UOM Cart Pricing Engine** (Mix-and-Match, BOGO, Volume Tiers, Floor-Price Margin Guards).
 - [`apps/api`](apps/api) — Fastify 5 + Drizzle ORM + PostgreSQL 16 REST API with immutable stock ledger (`stock_movements` + `stock_baselines` folding), idempotent offline POS uploads, bonus-case GRN effective cost math, margin-erosion alerts, and accounting CSV export.
+- [`apps/mcp-server`](apps/mcp-server) — OAuth 2.1 + PKCE S256 Streamable HTTP MCP Gateway (port 8788) connecting **Gemini Chat Web (Connected Apps / DevMode)**, **Antigravity (`agy`)**, and **Gemini CLI** to SupermarketOS read-only retail intelligence with RBAC & audit logging (see [`docs/MCP_GEMINI_SETUP.md`](docs/MCP_GEMINI_SETUP.md)).
 - [`apps/web`](apps/web) — React 19 + Vite + Vanilla CSS Back-Office, Owner BI Portal, and Live Offline-First POS Checkout Terminal Simulator.
 - [`apps/pos/src-tauri`](apps/pos/src-tauri) — Rust ESC/POS thermal receipt encoder & RJ-11 cash-drawer LAN library crate (foundation for Tauri 2 hardware bridge).
 - [`apps/mobile`](apps/mobile) — Phase 3 Expo Mobile Aisle Companion App roadmap specification (Zebra DataWedge / Sunmi PDA + camera scanning).

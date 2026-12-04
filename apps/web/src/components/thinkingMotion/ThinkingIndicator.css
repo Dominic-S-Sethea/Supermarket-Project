@@ -1,0 +1,159 @@
+.pm-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: middle;
+  color: inherit;
+  font: inherit;
+}
+
+.pm-thinking--canvas {
+  gap: 12px;
+}
+
+.pm-thinking--fullscreen {
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.pm-thinking-visual {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
+  background: transparent;
+}
+
+.pm-thinking-canvas,
+.pm-thinking-fallback {
+  display: block;
+  flex: none;
+  max-width: 100%;
+  height: auto !important;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+}
+
+.pm-thinking-copy {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pm-thinking--fullscreen .pm-thinking-copy {
+  align-items: center;
+}
+
+.pm-thinking-label {
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.pm-thinking-reason {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--pm-text-muted, var(--ink-muted, #94a3b8));
+  overflow-wrap: anywhere;
+}
+
+.pm-thinking-pause-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--pm-border, var(--border-hairline, rgba(215, 231, 255, 0.2)));
+  background: var(--pm-glass-soft, var(--bg-subtle, rgba(255, 255, 255, 0.06)));
+  color: var(--pm-text-secondary, var(--ink-secondary, currentColor));
+  cursor: pointer;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.pm-thinking-pause-btn:hover {
+  border-color: var(--pm-accent, var(--accent-primary, #54c8ff));
+  background: var(--pm-accent-soft, var(--accent-primary-soft, rgba(84, 200, 255, 0.16)));
+  color: var(--pm-text, var(--ink-primary, currentColor));
+}
+
+.pm-thinking-pause-btn[aria-pressed="true"] {
+  border-color: var(--pm-accent, var(--accent-primary, #54c8ff));
+  background: var(--pm-accent-soft, var(--accent-primary-soft, rgba(84, 200, 255, 0.16)));
+  color: var(--pm-accent-text, var(--accent-primary-ink, #54c8ff));
+}
+
+.pm-thinking-pause-btn:focus-visible {
+  outline: 2px solid var(--pm-accent, var(--focus-ring, #54c8ff));
+  outline-offset: 2px;
+}
+
+.pm-thinking-pause-btn svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+.pm-workflow-wire {
+  fill: none;
+  stroke: var(--workflow-wire, var(--pm-circuit-wire-idle, #607b99));
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.pm-workflow-signal {
+  fill: none;
+  stroke: var(--workflow-signal, var(--pm-circuit-signal, #34d5bf));
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-dasharray: 10 80;
+  pointer-events: none;
+  display: none;
+}
+
+.pm-workflow-signal[data-active="true"][data-visible="true"] {
+  display: block;
+  animation: pm-wire-travel var(--pm-wire-period, 0.8s) linear infinite;
+}
+
+@keyframes pm-wire-travel {
+  to {
+    stroke-dashoffset: -90;
+  }
+}
+
+.pm-motion-paused .pm-workflow-signal,
+.is-thinking-motion-paused .pm-workflow-signal,
+[data-thinking-paused="true"] .pm-workflow-signal {
+  animation-play-state: paused !important;
+}
+
+.pm-motion-off .pm-workflow-signal,
+html[data-pm-motion="reduced"] .pm-workflow-signal {
+  animation: none !important;
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pm-thinking-pause-btn {
+    transition: none;
+  }
+
+  .pm-workflow-signal {
+    animation: none !important;
+    display: none !important;
+  }
+}

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { UserRole } from "@supermarket/shared/dtos";
 import { formatBp, formatMoney } from "@supermarket/shared/money";
 import {
+  CreditCard,
   Gift,
   PauseCircle,
   PlayCircle,
@@ -16,6 +17,10 @@ import { apiGet, apiPatch, apiPost } from "../api";
 import { PageHeading } from "../components/PageHeading";
 import { SubTabBar } from "../components/SubTabBar";
 import { readQueryParam, syncQueryParam } from "../lib/urlSync";
+
+const StoredValueTab = lazy(() =>
+  import("../components/StoredValueTab").then((m) => ({ default: m.StoredValueTab }))
+);
 
 interface CustomerRow {
   id: string;
@@ -89,8 +94,13 @@ interface PromoRoiRow {
   verdict: "profit_accretive" | "margin_neutral" | "margin_dilutive" | "insufficient_data";
 }
 
-type LoyaltySubTab = "customers" | "coupons" | "promotions";
-const LOYALTY_SUBTABS: readonly LoyaltySubTab[] = ["customers", "coupons", "promotions"];
+type LoyaltySubTab = "customers" | "coupons" | "promotions" | "stored-value";
+const LOYALTY_SUBTABS: readonly LoyaltySubTab[] = [
+  "customers",
+  "coupons",
+  "promotions",
+  "stored-value",
+];
 
 function resolveLoyaltySubTab(): LoyaltySubTab {
   const fromUrl = readQueryParam("sub") as LoyaltySubTab | null;
@@ -440,6 +450,16 @@ export function LoyaltyPromosView({
                 </>
               ),
             },
+            {
+              id: "stored-value",
+              elementId: "loyalty-subtab-stored-value",
+              panelId: "loyalty-panel-stored-value",
+              label: (
+                <>
+                  <CreditCard size={14} aria-hidden="true" /> Gift Cards &amp; Credit
+                </>
+              ),
+            },
           ]}
         />
       </header>
@@ -477,35 +497,50 @@ export function LoyaltyPromosView({
         aria-labelledby={`loyalty-subtab-${subTab}`}
       >
 
-      <div className="kpi-strip">
-        <div className="kpi-tile">
-          <div className="kpi-label">Loyalty Members</div>
-          <div className="kpi-value">{custSummary?.totalCustomers ?? 0}</div>
-          <div className="kpi-meta">
-            Avg lifetime spend {formatMoney(custSummary?.avgLifetimeSpendCents ?? 0)}
+      {subTab !== "stored-value" && (
+        <div className="kpi-strip">
+          <div className="kpi-tile">
+            <div className="kpi-label">Loyalty Members</div>
+            <div className="kpi-value">{custSummary?.totalCustomers ?? 0}</div>
+            <div className="kpi-meta">
+              Avg lifetime spend {formatMoney(custSummary?.avgLifetimeSpendCents ?? 0)}
+            </div>
+          </div>
+          <div className="kpi-tile">
+            <div className="kpi-label">Outstanding Points Liability</div>
+            <div className="kpi-value">{(custSummary?.totalPoints ?? 0).toLocaleString()} pts</div>
+            <div className="kpi-meta">Accrued at 1 point per $1 spent at POS</div>
+          </div>
+          <div className="kpi-tile">
+            <div className="kpi-label">Active Single-Use Coupons</div>
+            <div className="kpi-value" style={{ color: "var(--accent-primary-ink)" }}>
+              {couponSummary?.activeCount ?? 0}
+            </div>
+            <div className="kpi-meta">
+              {formatMoney(couponSummary?.totalActiveValueCents ?? 0)} value ·{" "}
+              {couponSummary?.redeemedCount ?? 0} redeemed
+            </div>
+          </div>
+          <div className="kpi-tile">
+            <div className="kpi-label">Active POS Promotions</div>
+            <div className="kpi-value">{activePromoCount}</div>
+            <div className="kpi-meta">{promos.length} total rules configured</div>
           </div>
         </div>
-        <div className="kpi-tile">
-          <div className="kpi-label">Outstanding Points Liability</div>
-          <div className="kpi-value">{(custSummary?.totalPoints ?? 0).toLocaleString()} pts</div>
-          <div className="kpi-meta">Accrued at 1 point per $1 spent at POS</div>
-        </div>
-        <div className="kpi-tile">
-          <div className="kpi-label">Active Single-Use Coupons</div>
-          <div className="kpi-value" style={{ color: "var(--accent-primary-ink)" }}>
-            {couponSummary?.activeCount ?? 0}
-          </div>
-          <div className="kpi-meta">
-            {formatMoney(couponSummary?.totalActiveValueCents ?? 0)} value ·{" "}
-            {couponSummary?.redeemedCount ?? 0} redeemed
-          </div>
-        </div>
-        <div className="kpi-tile">
-          <div className="kpi-label">Active POS Promotions</div>
-          <div className="kpi-value">{activePromoCount}</div>
-          <div className="kpi-meta">{promos.length} total rules configured</div>
-        </div>
-      </div>
+      )}
+
+      {subTab === "stored-value" && (
+        <Suspense fallback={<div className="panel">Loading Gift Cards &amp; Store Credit...</div>}>
+          <StoredValueTab
+            userRole={userRole}
+            onFeedback={(msg) => {
+              setErrorMsg(null);
+              setFeedback(msg);
+            }}
+            onError={(msg) => setErrorMsg(msg)}
+          />
+        </Suspense>
+      )}
 
       {/* 1. Customers Tab */}
       {subTab === "customers" && (

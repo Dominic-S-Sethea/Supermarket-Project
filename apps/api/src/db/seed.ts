@@ -7,7 +7,11 @@ import {
 import { eq, isNotNull, sql } from "drizzle-orm";
 import { hashPin } from "../plugins/auth.js";
 import { applyDatabaseConstraintsAndViews } from "./applyConstraints.js";
-import { seedFreshDepartmentsAndBom } from "./seedFresh.js";
+import {
+  ensureBaselineInventoryLocations,
+  seedFreshDepartmentsAndBom,
+  splitStockByLocation,
+} from "./seedFresh.js";
 import {
   auditLogs,
   categories,
@@ -19,6 +23,7 @@ import {
   grnVariances,
   hourlyStockSnapshots,
   inventoryBatches,
+  locationStockBalances,
   loyaltyLedger,
   marginAlerts,
   pool,
@@ -410,6 +415,7 @@ async function seed() {
       }
     }
     const rng = createRng(20261126);
+    await syncMissingLocationStockBalances();
     await seedShiftTelemetryAndDaypart(rng);
     await seedRetailExpansionData(rng);
     await seedFreshDepartmentsAndBom();
@@ -528,8 +534,11 @@ async function seed() {
 
   const allBarcodes: (typeof productBarcodes.$inferInsert)[] = [];
   const allBaselines: (typeof stockBaselines.$inferInsert)[] = [];
+  const allLocationBalances: (typeof locationStockBalances.$inferInsert)[] = [];
   const allBatches: (typeof inventoryBatches.$inferInsert)[] = [];
   const allSupplierLinks: (typeof supplierProducts.$inferInsert)[] = [];
+
+  const { salesFloorId, backroomId } = await ensureBaselineInventoryLocations();
 
   const categoryIdByName = new Map<string, string>();
   let skuSeq = 1;
@@ -698,6 +707,25 @@ async function seed() {
           quantity: onHandUnits,
         });
 
+        const { salesFloorQty, backroomQty } = splitStockByLocation(
+          onHandUnits,
+          `${deptTpl.aislePrefix}-S${aisleNum}`
+        );
+        allLocationBalances.push(
+          {
+            locationId: salesFloorId,
+            productId,
+            quantity: salesFloorQty,
+            minShelfUnits: 5,
+          },
+          {
+            locationId: backroomId,
+            productId,
+            quantity: backroomQty,
+            minShelfUnits: 5,
+          }
+        );
+
         // FEFO Best-Before Batch (create realistic upcoming expiries for ~2% of SKUs)
         const daysToExpiry =
           rng() < 0.014
@@ -743,6 +771,14 @@ async function seed() {
   await chunkInsert(allBarcodes, 600, (c) => db.insert(productBarcodes).values(c));
   await chunkInsert(allSupplierLinks, 500, (c) => db.insert(supplierProducts).values(c));
   await chunkInsert(allBaselines, 500, (c) => db.insert(stockBaselines).values(c));
+  await chunkInsert(allLocationBalances, 500, (c) =>
+    db
+      .insert(locationStockBalances)
+      .values(c)
+      .onConflictDoNothing({
+        target: [locationStockBalances.locationId, locationStockBalances.productId],
+      })
+  );
   await chunkInsert(allBatches, 500, (c) => db.insert(inventoryBatches).values(c));
 
   // 5. Active Supermarket Promotions
@@ -1143,6 +1179,60 @@ async function seed() {
     `Seed completed in ${elapsed}s: ${allProducts.length} SKUs, ${allBarcodes.length} barcodes, ${saleRows.length} receipts.`
   );
   await pool.end();
+}
+
+/**
+ * Backfills location_stock_balances for any products in stock_baselines that have no location balances yet,
+ * splitting stock across SALES_FLOOR and BACKROOM so totals match stock_baselines.quantity.
+ */
+async function syncMissingLocationStockBalances() {
+  const { salesFloorId, backroomId } = await ensureBaselineInventoryLocations();
+  const missingRows = await db.execute(sql`
+    SELECT
+      sb.product_id::text AS product_id,
+      GREATEST(0, sb.quantity)::int AS quantity,
+      p.aisle_location AS aisle_location
+    FROM stock_baselines sb
+    JOIN products p ON p.id = sb.product_id
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM location_stock_balances lsb
+      WHERE lsb.product_id = sb.product_id
+    )
+  `);
+
+  if (missingRows.rows.length === 0) return;
+
+  const inserts: (typeof locationStockBalances.$inferInsert)[] = [];
+  for (const row of missingRows.rows as Record<string, unknown>[]) {
+    const productId = String(row.product_id);
+    const totalQty = Number(row.quantity ?? 0);
+    const aisleLocation = row.aisle_location ? String(row.aisle_location) : null;
+    const { salesFloorQty, backroomQty } = splitStockByLocation(totalQty, aisleLocation);
+    inserts.push(
+      {
+        locationId: salesFloorId,
+        productId,
+        quantity: salesFloorQty,
+        minShelfUnits: 5,
+      },
+      {
+        locationId: backroomId,
+        productId,
+        quantity: backroomQty,
+        minShelfUnits: 5,
+      }
+    );
+  }
+  await chunkInsert(inserts, 500, (c) =>
+    db
+      .insert(locationStockBalances)
+      .values(c)
+      .onConflictDoNothing({
+        target: [locationStockBalances.locationId, locationStockBalances.productId],
+      })
+  );
+  console.log(`Synced location_stock_balances for ${missingRows.rows.length} products.`);
 }
 
 /**
@@ -1634,17 +1724,17 @@ async function seedRetailExpansionData(rng: () => number) {
           const invLineTotal = receivedCases * (item.caseCostCents + overchargePerCase);
           grnInvoiceTotal += invLineTotal;
 
+          const baseUnits = receivedCases * item.caseQty;
           await db.insert(purchaseOrderLines).values({
             poId,
             productId: item.productId,
             caseQty: item.caseQty,
             orderedCases,
             receivedCases,
+            receivedUnits: baseUnits,
             unitCostCents: Math.max(1, Math.round(item.caseCostCents / Math.max(1, item.caseQty))),
             lineTotalCents: orderedCases * item.caseCostCents,
           });
-
-          const baseUnits = receivedCases * item.caseQty;
           const effUnitCost = baseUnits > 0 ? Math.round(invLineTotal / baseUnits) : 0;
           const bestBefore = new Date(grnReceived.getTime() + 180 * 86400_000)
             .toISOString()
@@ -1717,6 +1807,13 @@ async function seedRetailExpansionData(rng: () => number) {
     }
     console.log("Seeded historical PO -> GRN deliveries and 3-way dock variances.");
   }
+
+  // Ensure any pre-existing historical PO lines have received_units synced with received_cases * case_qty
+  await db.execute(sql`
+    UPDATE purchase_order_lines
+    SET received_units = received_cases * case_qty
+    WHERE received_units = 0 AND received_cases > 0
+  `);
 
   // 3. Initial Pending Shelf Tags (from open margin alerts / near-expiry items)
   const [{ count: tagCount }] = await db

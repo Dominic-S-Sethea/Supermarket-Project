@@ -1,7 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Plus, Send, Sparkles, Terminal, X } from "lucide-react";
 import { apiGet, apiPost, formatApiErrorPayload, triggerUnauthorized } from "../api";
+import type { ThinkingState } from "../lib/thinkingMotion";
+import { playSoundEvent } from "../utils/soundEngine";
 import { SlideDrawer } from "./AccessibleDialog";
+import { ThinkingBlock } from "./aiWorkspace/ThinkingBlock";
+import { ConfirmActionButton } from "./ConfirmActionButton";
+import { ThinkingIndicator } from "./thinkingMotion";
+import "./AiCopilotDrawer.css";
 
 interface ToolTrace {
   tool: string;
@@ -55,6 +61,12 @@ const STARTER_PROMPTS = [
   "Design a weekend combo promo from our top Market Basket pair",
 ];
 
+function formatToolCallsTrace(tools: ToolTrace[]): string {
+  return tools
+    .map((t) => `• ${t.tool}: ${t.summary}`)
+    .join("\n");
+}
+
 export function AiCopilotDrawer({
   open,
   initialPrompt,
@@ -78,11 +90,12 @@ export function AiCopilotDrawer({
   const [sending, setSending] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [streamingText, setStreamingText] = useState("");
+  const [liveThinkingText, setLiveThinkingText] = useState("");
   const [liveTools, setLiveTools] = useState<ToolTrace[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [isDesktopDocked, setIsDesktopDocked] = useState(() =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 1024px)").matches
+      ? window.matchMedia("(min-width: 1480px)").matches
       : false
   );
 
@@ -133,7 +146,7 @@ export function AiCopilotDrawer({
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 1024px)");
+    const mq = window.matchMedia("(min-width: 1480px)");
     const sync = () => setIsDesktopDocked(mq.matches);
     sync();
     if (typeof mq.addEventListener === "function") {
@@ -221,7 +234,7 @@ export function AiCopilotDrawer({
     }
     runScroll();
     return undefined;
-  }, [messages.length, streamingText, liveTools.length]);
+  }, [messages.length, streamingText, liveTools.length, liveThinkingText]);
 
   const loadConversation = async (id: string) => {
     abortActiveStream();
@@ -231,6 +244,7 @@ export function AiCopilotDrawer({
 
     setSending(false);
     setStreamingText("");
+    setLiveThinkingText("");
     setLiveTools([]);
     setError(null);
     try {
@@ -263,6 +277,7 @@ export function AiCopilotDrawer({
     setError(null);
     setSending(true);
     setStreamingText("");
+    setLiveThinkingText("");
     setLiveTools([]);
     setInput("");
 
@@ -294,6 +309,8 @@ export function AiCopilotDrawer({
 
       if (ev.type === "meta" && ev.conversationId) {
         setConversationId(ev.conversationId);
+      } else if (ev.type === "thinking" && ev.text) {
+        setLiveThinkingText((prev) => prev + ev.text);
       } else if (ev.type === "tool_call" && ev.tool) {
         setLiveTools((prev) => [
           ...prev,
@@ -326,7 +343,13 @@ export function AiCopilotDrawer({
         ]);
         setActions(ev.actions ?? []);
         setStreamingText("");
+        setLiveThinkingText("");
         setLiveTools([]);
+        try {
+          playSoundEvent("ai_reply");
+        } catch {
+          // ignore audio unavailability in headless environments
+        }
         void loadStatusAndHistory();
       } else if (ev.type === "error") {
         throw new Error(ev.error ?? "Streaming failed");
@@ -389,6 +412,7 @@ export function AiCopilotDrawer({
         setInput((curr) => (curr ? curr : clean));
       }
       setStreamingText("");
+      setLiveThinkingText("");
       setLiveTools([]);
     } finally {
       if (streamAbortRef.current === controller) {
@@ -428,6 +452,35 @@ export function AiCopilotDrawer({
     }
   };
 
+  const lastUserPrompt = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === "user") return messages[i]!.content;
+    }
+    return undefined;
+  }, [messages]);
+
+  const activeToolName = useMemo(() => {
+    const running = liveTools.find((t) => t.summary === "running...");
+    return running?.tool ?? liveTools[liveTools.length - 1]?.tool;
+  }, [liveTools]);
+
+  const liveThinkingState: ThinkingState = useMemo(() => {
+    if (sending) {
+      if (streamingText.length > 0) return "streaming";
+      if (liveTools.length > 0) return "tool-running";
+      return "thinking";
+    }
+    if (actions.some((a) => a.status === "pending")) return "awaiting-approval";
+    return "idle";
+  }, [actions, liveTools.length, sending, streamingText.length]);
+
+  const liveThinkingBlockText = useMemo(() => {
+    const parts: string[] = [];
+    if (liveThinkingText.trim()) parts.push(liveThinkingText.trim());
+    if (liveTools.length > 0) parts.push(formatToolCallsTrace(liveTools));
+    return parts.join("\n\n");
+  }, [liveThinkingText, liveTools]);
+
   if (!open) return null;
 
   const panelBody = (
@@ -435,8 +488,15 @@ export function AiCopilotDrawer({
       <div className="ai-header-row">
         <div>
           <div className="ai-header-title">
-            <span className="icon-tile-md tone-violet" aria-hidden="true">
-              <Sparkles size={17} />
+            <span className="ai-copilot-hero-mark" aria-hidden="true">
+              <ThinkingIndicator
+                placement="floating"
+                state={liveThinkingState}
+                size={26}
+                prompt={lastUserPrompt}
+                toolName={activeToolName}
+                decorative
+              />
             </span>
             <div>
               <h2 id="ai-copilot-drawer-title">Store Manager AI Copilot</h2>
@@ -461,6 +521,7 @@ export function AiCopilotDrawer({
               setMessages([]);
               setActions([]);
               setStreamingText("");
+              setLiveThinkingText("");
               setLiveTools([]);
               setError(null);
             }}
@@ -529,29 +590,62 @@ export function AiCopilotDrawer({
             ))}
           </div>
         ) : (
-          messages.map((m) => (
-            <div key={m.id} className={`ai-bubble ${m.role}`}>
-              <div className="ai-bubble-role">
-                {m.role === "user" ? "You" : "SupermarketOS Copilot"}
-              </div>
-              <div style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>{m.content}</div>
-              {m.toolCallsJson && m.toolCallsJson.length > 0 && (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 8 }}>
-                  {m.toolCallsJson.map((t, idx) => (
-                    <span key={`${t.tool}-${idx}`} className="tag tag-neutral mono" style={{ fontSize: 11.5 }}>
-                      <Terminal size={10} aria-hidden="true" /> {t.tool}: {t.summary}
-                    </span>
-                  ))}
+          messages.map((m, idx) => {
+            const precedingUser =
+              m.role === "assistant" && idx > 0 && messages[idx - 1]?.role === "user"
+                ? messages[idx - 1]!.content
+                : undefined;
+            return (
+              <div key={m.id} className={`ai-bubble ${m.role}`}>
+                <div className="ai-bubble-role">
+                  {m.role === "user" ? "You" : "SupermarketOS Copilot"}
                 </div>
-              )}
-            </div>
-          ))
+                {m.role === "assistant" && m.toolCallsJson && m.toolCallsJson.length > 0 && (
+                  <ThinkingBlock
+                    active={false}
+                    text={formatToolCallsTrace(m.toolCallsJson)}
+                    prompt={precedingUser}
+                    toolName={m.toolCallsJson[0]?.tool}
+                  />
+                )}
+                <div style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>{m.content}</div>
+                {m.toolCallsJson && m.toolCallsJson.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 8 }}>
+                    {m.toolCallsJson.map((t, toolIdx) => (
+                      <span key={`${t.tool}-${toolIdx}`} className="tag tag-neutral mono" style={{ fontSize: 11.5 }}>
+                        <Terminal size={10} aria-hidden="true" /> {t.tool}: {t.summary}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
         {sending && (
           <div className="ai-bubble assistant" aria-live="polite">
-            <div className="ai-bubble-role">
-              SupermarketOS Copilot · <span className="mono">STREAMING</span>
+            <div className="ai-copilot-streaming-head">
+              <div className="ai-bubble-role" style={{ marginBottom: 0 }}>
+                SupermarketOS Copilot · <span className="mono">STREAMING</span>
+              </div>
+              <ThinkingIndicator
+                placement="chat"
+                state={liveThinkingState}
+                size={20}
+                prompt={lastUserPrompt}
+                toolName={activeToolName}
+                showLabel
+                showPauseControl
+              />
             </div>
+            {liveThinkingBlockText && (
+              <ThinkingBlock
+                active={true}
+                text={liveThinkingBlockText}
+                prompt={lastUserPrompt}
+                toolName={activeToolName}
+              />
+            )}
             {liveTools.length > 0 && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
                 {liveTools.map((t, idx) => (
@@ -611,16 +705,19 @@ export function AiCopilotDrawer({
               )}
               {a.status === "pending" && (
                 <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                  <button
+                  <ConfirmActionButton
                     id={`approve-ai-action-${a.id}`}
-                    type="button"
+                    label={
+                      <>
+                        <Check size={13} aria-hidden="true" /> Approve &amp; Execute
+                      </>
+                    }
+                    confirmLabel={busyActionId === a.id ? "Applying..." : "Confirm & Execute"}
                     className="btn btn-primary btn-sm"
+                    confirmClassName="btn btn-primary btn-sm"
                     disabled={busyActionId !== null}
-                    onClick={() => void handleActionDecision(a.id, "execute")}
-                  >
-                    <Check size={13} aria-hidden="true" />{" "}
-                    {busyActionId === a.id ? "Applying..." : "Approve & Execute"}
-                  </button>
+                    onConfirm={() => handleActionDecision(a.id, "execute")}
+                  />
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -673,7 +770,10 @@ export function AiCopilotDrawer({
         ref={dockedAsideRef}
         id="ai-copilot-drawer"
         aria-labelledby="ai-copilot-drawer-title"
-        className="ai-drawer ai-docked-panel"
+        className="ai-drawer ai-docked-panel pm-copilot-glass"
+        data-ai-component="copilot.drawer"
+        data-ai-component-id="copilot.drawer"
+        data-ai-editable="true"
       >
         {panelBody}
       </aside>
@@ -686,9 +786,17 @@ export function AiCopilotDrawer({
       onClose={onClose}
       labelledBy="ai-copilot-drawer-title"
       initialFocusRef={inputRef}
-      className="ai-drawer"
+      className="ai-drawer pm-copilot-glass"
     >
-      {panelBody}
+      <div
+        id="ai-copilot-drawer"
+        data-ai-component="copilot.drawer"
+        data-ai-component-id="copilot.drawer"
+        data-ai-editable="true"
+        style={{ display: "flex", flexDirection: "column", gap: 14, height: "100%", minHeight: 0 }}
+      >
+        {panelBody}
+      </div>
     </SlideDrawer>
   );
 }

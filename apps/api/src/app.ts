@@ -13,14 +13,26 @@ import {
 } from "./plugins/security.js";
 import { adminRoutes } from "./routes/admin.js";
 import { aiRoutes } from "./routes/ai.js";
+import { aiVisualEditorRoutes } from "./routes/aiVisualEditor.js";
 import { analyticsRoutes } from "./routes/analytics.js";
+import { apRoutes } from "./routes/ap.js";
 import { authRoutes } from "./routes/auth.js";
 import { catalogRoutes } from "./routes/catalog.js";
 import { exportRoutes } from "./routes/exports.js";
+import { feedbackRoutes } from "./routes/feedback.js";
+import { fiscalRoutes } from "./routes/fiscal.js";
 import { inventoryRoutes } from "./routes/inventory.js";
+import { liveEventRoutes } from "./routes/liveEvents.js";
+import { lowStockAlertRoutes } from "./routes/lowStockAlerts.js";
 import { loyaltyRoutes } from "./routes/loyalty.js";
+import { mcpInternalRoutes } from "./routes/mcpInternal.js";
 import { operationsRoutes } from "./routes/operations.js";
 import { posRoutes } from "./routes/pos.js";
+import { posConnectorRoutes } from "./routes/posConnectors.js";
+import { storedValueRoutes } from "./routes/storedValue.js";
+import { telemetryRoutes } from "./routes/telemetry.js";
+import { transferRoutes } from "./routes/transfers.js";
+import { uiPreferencesRoutes } from "./routes/uiPreferences.js";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -50,6 +62,9 @@ export async function buildApp(logger = true) {
             paths: [
               "req.headers.authorization",
               "req.headers.cookie",
+              "req.headers['x-mcp-gateway-secret']",
+              "req.headers['x-pos-api-key']",
+              "req.headers['x-pos-signature']",
               "res.headers['set-cookie']",
               "*.pin",
               "*.currentPin",
@@ -168,13 +183,25 @@ export async function buildApp(logger = true) {
   await app.register(authRoutes);
   await app.register(catalogRoutes);
   await app.register(posRoutes);
+  await app.register(fiscalRoutes);
+  await app.register(storedValueRoutes);
   await app.register(inventoryRoutes);
+  await app.register(transferRoutes);
+  await app.register(apRoutes);
   await app.register(loyaltyRoutes);
   await app.register(operationsRoutes);
   await app.register(analyticsRoutes);
   await app.register(adminRoutes);
   await app.register(exportRoutes);
+  await app.register(posConnectorRoutes);
+  await app.register(lowStockAlertRoutes);
+  await app.register(liveEventRoutes);
   await app.register(aiRoutes);
+  await app.register(mcpInternalRoutes);
+  await app.register(uiPreferencesRoutes);
+  await app.register(feedbackRoutes);
+  await app.register(aiVisualEditorRoutes);
+  await app.register(telemetryRoutes);
 
   // Periodic background stock ledger folding (every 5 minutes outside test runs)
   if (!process.env.VITEST) {

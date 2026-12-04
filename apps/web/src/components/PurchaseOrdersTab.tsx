@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { formatMoney } from "@supermarket/shared/money";
+import type { UnitMode } from "@supermarket/shared/dtos";
+import { computeInventoryValueCents, formatMoney } from "@supermarket/shared/money";
 import {
   CheckCircle2,
   ClipboardCheck,
   FileText,
   PackageCheck,
   RefreshCw,
+  Scale,
   Send,
   XCircle,
 } from "lucide-react";
@@ -32,10 +34,14 @@ interface PurchaseOrderLineDetail {
   productId: string;
   sku: string;
   productName: string;
+  unitMode?: UnitMode;
   caseQty: number;
   orderedCases: number;
   receivedCases: number;
   remainingCases: number;
+  orderedUnits?: number;
+  receivedUnits?: number;
+  remainingUnits?: number;
   unitCostCents: number;
   lineTotalCents: number;
 }
@@ -46,6 +52,8 @@ interface PurchaseOrderDetailPayload {
   grns: {
     id: string;
     invoiceNumber: string;
+    deliveryNoteNumber?: string | null;
+    receiptMode?: string;
     receivedBy: string;
     totalInvoiceCents: number;
     receivedAt: string;
@@ -55,6 +63,18 @@ interface PurchaseOrderDetailPayload {
     varianceType: string;
     financialImpactCents: number;
     status: string;
+  }[];
+  apInvoices?: {
+    id: string;
+    invoiceNumber: string;
+    invoiceDate: string;
+    totalBilledCents: number;
+    creditNoteCents: number;
+    approvedPayableCents: number;
+    matchStatus: string;
+    paymentStatus: string;
+    discrepancyCount: number;
+    discrepancyExposureCents: number;
   }[];
 }
 
@@ -67,7 +87,14 @@ export interface ReceiveAgainstPoDraft {
   productName: string;
   caseQty: number;
   paidCases: number;
+  looseUnits?: number;
   invoiceLineTotalCents: number;
+}
+
+export interface EnterApInvoiceDraft {
+  poId: string;
+  poNumber: string;
+  supplierId: string;
 }
 
 const STATUS_TAG: Record<string, string> = {
@@ -80,11 +107,17 @@ const STATUS_TAG: Record<string, string> = {
 };
 
 export function PurchaseOrdersTab({
+  canManage = true,
+  canEnterApInvoice = false,
   onReceiveAgainstPo,
+  onEnterApInvoice,
   onFeedback,
   onError,
 }: {
-  onReceiveAgainstPo: (draft: ReceiveAgainstPoDraft) => void;
+  canManage?: boolean;
+  canEnterApInvoice?: boolean;
+  onReceiveAgainstPo?: (draft: ReceiveAgainstPoDraft) => void;
+  onEnterApInvoice?: (draft: EnterApInvoiceDraft) => void;
   onFeedback: (msg: string) => void;
   onError: (msg: string) => void;
 }) {
@@ -159,7 +192,7 @@ export function PurchaseOrdersTab({
     po: PurchaseOrderRow,
     nextStatus: "approved" | "sent" | "cancelled"
   ) => {
-    if (busyId) return;
+    if (!canManage || busyId) return;
     setBusyId(`${po.id}-${nextStatus}`);
     try {
       await apiPatch(`/api/purchasing/orders/${po.id}/status`, { status: nextStatus });
@@ -352,7 +385,25 @@ export function PurchaseOrdersTab({
                 <span className="tag tag-neutral mono">
                   Est: {formatMoney(detail.order.estimatedCostCents)}
                 </span>
-                {detail.order.status === "draft" && (
+                {canEnterApInvoice &&
+                  onEnterApInvoice &&
+                  detail.order.status !== "cancelled" && (
+                    <button
+                      id="po-enter-ap-invoice-btn"
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() =>
+                        onEnterApInvoice({
+                          poId: detail.order.id,
+                          poNumber: detail.order.poNumber,
+                          supplierId: detail.order.supplierId,
+                        })
+                      }
+                    >
+                      <Scale size={13} aria-hidden="true" /> Enter Supplier Invoice (AP)
+                    </button>
+                  )}
+                {canManage && detail.order.status === "draft" && (
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
@@ -362,7 +413,7 @@ export function PurchaseOrdersTab({
                     <CheckCircle2 size={13} /> Approve PO
                   </button>
                 )}
-                {detail.order.status === "approved" && (
+                {canManage && detail.order.status === "approved" && (
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -372,7 +423,7 @@ export function PurchaseOrdersTab({
                     <Send size={13} aria-hidden="true" /> Mark Sent to Vendor
                   </button>
                 )}
-                {["draft", "approved", "sent"].includes(detail.order.status) && (
+                {canManage && ["draft", "approved", "sent"].includes(detail.order.status) && (
                   <ConfirmActionButton
                     label={
                       <>
@@ -407,53 +458,74 @@ export function PurchaseOrdersTab({
                     </tr>
                   </thead>
                   <tbody>
-                    {detail.lines.map((line) => (
-                      <tr key={line.id}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>{line.productName}</div>
-                          <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                            {line.sku} · ×{line.caseQty} units/case
-                          </div>
-                        </td>
-                        <td className="text-right mono">{line.orderedCases} cs</td>
-                        <td className="text-right mono">
-                          {line.receivedCases} cs
-                          {line.remainingCases > 0 && (
-                            <div style={{ fontSize: 11, color: "var(--accent-amber)" }}>
-                              {line.remainingCases} remaining
+                    {detail.lines.map((line) => {
+                      const orderedUnits = line.orderedUnits ?? line.orderedCases * line.caseQty;
+                      const receivedUnits = line.receivedUnits ?? line.receivedCases * line.caseQty;
+                      const remainingUnits =
+                        line.remainingUnits ?? Math.max(0, orderedUnits - receivedUnits);
+                      return (
+                        <tr key={line.id}>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{line.productName}</div>
+                            <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                              {line.sku} · ×{line.caseQty} units/case
                             </div>
-                          )}
-                        </td>
-                        <td className="text-right mono">{formatMoney(line.unitCostCents)}</td>
-                        <td className="text-right">
-                          {line.remainingCases > 0 &&
-                          !["received", "cancelled"].includes(detail.order.status) ? (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              onClick={() =>
-                                onReceiveAgainstPo({
-                                  poId: detail.order.id,
-                                  poNumber: detail.order.poNumber,
-                                  supplierId: detail.order.supplierId,
-                                  productId: line.productId,
-                                  sku: line.sku,
-                                  productName: line.productName,
-                                  caseQty: line.caseQty,
-                                  paidCases: line.remainingCases,
-                                  invoiceLineTotalCents:
-                                    line.remainingCases * line.caseQty * line.unitCostCents,
-                                })
-                              }
-                            >
-                              <PackageCheck size={13} /> Receive Against PO
-                            </button>
-                          ) : (
-                            <span className="tag tag-green">Complete</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="text-right mono">
+                            <div>{line.orderedCases} cs</div>
+                            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                              {orderedUnits} u
+                            </div>
+                          </td>
+                          <td className="text-right mono">
+                            <div>
+                              {line.receivedCases} cs ({receivedUnits} / {orderedUnits} u)
+                            </div>
+                            {remainingUnits > 0 && (
+                              <div style={{ fontSize: 11, color: "var(--accent-amber)" }}>
+                                {remainingUnits} u remaining
+                              </div>
+                            )}
+                          </td>
+                          <td className="text-right mono">{formatMoney(line.unitCostCents)}</td>
+                          <td className="text-right">
+                            {remainingUnits > 0 &&
+                            !["received", "cancelled"].includes(detail.order.status) ? (
+                              canManage && onReceiveAgainstPo ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() =>
+                                    onReceiveAgainstPo({
+                                      poId: detail.order.id,
+                                      poNumber: detail.order.poNumber,
+                                      supplierId: detail.order.supplierId,
+                                      productId: line.productId,
+                                      sku: line.sku,
+                                      productName: line.productName,
+                                      caseQty: line.caseQty,
+                                      paidCases: Math.floor(remainingUnits / line.caseQty),
+                                      looseUnits: remainingUnits % line.caseQty,
+                                      invoiceLineTotalCents: computeInventoryValueCents(
+                                        remainingUnits,
+                                        line.unitCostCents,
+                                        line.unitMode ?? "each"
+                                      ),
+                                    })
+                                  }
+                                >
+                                  <PackageCheck size={13} /> Receive Against PO
+                                </button>
+                              ) : (
+                                <span className="tag tag-amber">Open ({remainingUnits} u)</span>
+                              )
+                            ) : (
+                              <span className="tag tag-green">Complete</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -476,9 +548,13 @@ export function PurchaseOrdersTab({
                       <tbody>
                         {detail.grns.map((g) => (
                           <tr key={g.id}>
-                            <td className="mono">{g.invoiceNumber}</td>
+                            <td className="mono">{g.deliveryNoteNumber ?? g.invoiceNumber}</td>
                             <td>{g.receivedBy}</td>
-                            <td className="text-right mono">{formatMoney(g.totalInvoiceCents)}</td>
+                            <td className="text-right mono">
+                              {g.receiptMode === "blind_dock"
+                                ? "Blind Dock"
+                                : formatMoney(g.totalInvoiceCents)}
+                            </td>
                             <td className="mono" style={{ fontSize: 11.5 }}>
                               {new Date(g.receivedAt).toLocaleDateString()}
                             </td>
@@ -490,9 +566,52 @@ export function PurchaseOrdersTab({
                 </div>
               )}
 
+              {detail.apInvoices && detail.apInvoices.length > 0 && (
+                <div>
+                  <h3 style={{ fontSize: 13, margin: "4px 0 8px" }}>
+                    Linked AP Supplier Invoices ({detail.apInvoices.length})
+                  </h3>
+                  <div className="table-wrap" role="region" aria-label="Linked AP invoices" tabIndex={0}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Invoice #</th>
+                          <th className="text-right">Billed</th>
+                          <th className="text-right">Payable</th>
+                          <th>Payment Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.apInvoices.map((ap) => (
+                          <tr key={ap.id}>
+                            <td className="mono">{ap.invoiceNumber}</td>
+                            <td className="text-right mono">{formatMoney(ap.totalBilledCents)}</td>
+                            <td className="text-right mono">{formatMoney(ap.approvedPayableCents)}</td>
+                            <td>
+                              <span
+                                className={`tag ${
+                                  ap.paymentStatus === "blocked_discrepancy"
+                                    ? "tag-red"
+                                    : ap.paymentStatus === "approved_for_payment" ||
+                                        ap.paymentStatus === "paid"
+                                      ? "tag-green"
+                                      : "tag-amber"
+                                }`}
+                              >
+                                {ap.paymentStatus.replace(/_/g, " ")}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {detail.variances.length > 0 && (
                 <div className="banner banner-amber" style={{ fontSize: 12.5 }}>
-                  {detail.variances.length} 3-way dock variance(s) detected on this PO — inspect and dispute in the Supplier OTIF &amp; 3-Way Match tab.
+                  {detail.variances.length} 3-way dock variance(s) detected on this PO — inspect in Supplier OTIF &amp; 3-Way Match or resolve invoice holds in AP &amp; 3-Way Match.
                 </div>
               )}
             </div>

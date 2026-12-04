@@ -59,6 +59,7 @@ export const PosCartPanel = memo(function PosCartPanel({
   secondaryFxRate,
   secondaryRoundingStep,
   removedUndoLine,
+  hasSupervisorOverride = false,
   onClearCart,
   onRemoveLine,
   onDecrementLine,
@@ -98,6 +99,7 @@ export const PosCartPanel = memo(function PosCartPanel({
   secondaryFxRate: number;
   secondaryRoundingStep: number;
   removedUndoLine: CartInputLine | null;
+  hasSupervisorOverride?: boolean;
   onClearCart: () => void;
   onRemoveLine: (lineKey: string) => void;
   onDecrementLine: (lineKey: string) => void;
@@ -159,7 +161,7 @@ export const PosCartPanel = memo(function PosCartPanel({
               className="btn btn-sm"
               disabled={submittingSale}
               onClick={() => {
-                if (cartLength >= 2) {
+                if (cartLength >= 2 || hasSupervisorOverride) {
                   setConfirmClear(true);
                 } else {
                   onClearCart();

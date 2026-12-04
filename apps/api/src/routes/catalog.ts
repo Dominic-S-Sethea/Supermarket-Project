@@ -40,6 +40,7 @@ import {
 } from "../lib/helpers.js";
 import { requireAuth, requireRole } from "../plugins/auth.js";
 import { createRateLimiter } from "../plugins/security.js";
+import { invalidatePosBootstrapCache } from "./pos.js";
 
 const UuidSchema = z.string().uuid();
 
@@ -68,6 +69,7 @@ export async function catalogRoutes(app: FastifyInstance) {
   app.get("/api/meta", { preHandler: [requireAuth] }, async (req) => {
     const role = req.authUser?.role;
     const canSeeSuppliers = role !== "cashier";
+    const canSeeMarginGuard = role === "owner" || role === "manager" || role === "accountant";
     const [depts, cats, taxes, sups, promos, staff] = await Promise.all([
       db.select().from(departments).orderBy(asc(departments.name)),
       db.select().from(categories).orderBy(asc(categories.name)),
@@ -99,18 +101,26 @@ export async function catalogRoutes(app: FastifyInstance) {
       categories: cats,
       taxRates: taxes,
       suppliers: sups,
-      promotions: promos,
+      promotions: canSeeMarginGuard
+        ? promos
+        : promos.map((pr) => ({ ...pr, minMarginGuardBp: null })),
       staff,
     };
   });
 
   // Active & scheduled promotions
-  app.get("/api/promotions", { preHandler: [requireAuth] }, async () => {
+  app.get("/api/promotions", { preHandler: [requireAuth] }, async (req) => {
+    const role = req.authUser?.role;
+    const canSeeMarginGuard = role === "owner" || role === "manager" || role === "accountant";
     const rows = await db
       .select()
       .from(promotions)
       .orderBy(asc(promotions.priority));
-    return { promotions: rows };
+    return {
+      promotions: canSeeMarginGuard
+        ? rows
+        : rows.map((pr) => ({ ...pr, minMarginGuardBp: null })),
+    };
   });
 
   app.post(
@@ -151,6 +161,7 @@ export async function catalogRoutes(app: FastifyInstance) {
         return row;
       });
 
+      invalidatePosBootstrapCache();
       return reply.status(201).send(created);
     }
   );
@@ -190,6 +201,7 @@ export async function catalogRoutes(app: FastifyInstance) {
       });
       if (!updated) return reply.status(404).send({ error: "Promotion not found." });
 
+      invalidatePosBootstrapCache();
       return { promotion: updated };
     }
   );
@@ -232,15 +244,7 @@ export async function catalogRoutes(app: FastifyInstance) {
     }
 
     if (segment) {
-      const segRows = await db
-        .select({ productId: analyticsAbcXyz.productId })
-        .from(analyticsAbcXyz)
-        .where(eq(analyticsAbcXyz.segment, segment));
-      const pIds = segRows.map((r) => r.productId);
-      if (pIds.length === 0) {
-        return { items: [], total: 0, page, pageSize };
-      }
-      conditions.push(inArray(products.id, pIds));
+      conditions.push(eq(analyticsAbcXyz.segment, segment));
     }
 
     if (search) {
@@ -282,10 +286,16 @@ export async function catalogRoutes(app: FastifyInstance) {
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
     const [countRows, rows] = await Promise.all([
-      db
-        .select({ total: sql<number>`count(*)::int` })
-        .from(products)
-        .where(whereClause),
+      segment
+        ? db
+            .select({ total: sql<number>`count(*)::int` })
+            .from(products)
+            .innerJoin(analyticsAbcXyz, eq(products.id, analyticsAbcXyz.productId))
+            .where(whereClause)
+        : db
+            .select({ total: sql<number>`count(*)::int` })
+            .from(products)
+            .where(whereClause),
       db
         .select({
           id: products.id,
@@ -568,6 +578,7 @@ export async function catalogRoutes(app: FastifyInstance) {
       });
 
       invalidateEmbeddingCache();
+      invalidatePosBootstrapCache();
       return reply.status(201).send({ id: productId });
     }
   );
@@ -632,6 +643,7 @@ export async function catalogRoutes(app: FastifyInstance) {
         return inserted;
       });
 
+      invalidatePosBootstrapCache();
       return reply.status(201).send(created);
     }
   );
@@ -693,6 +705,7 @@ export async function catalogRoutes(app: FastifyInstance) {
       });
 
       if (!updated) return reply.status(404).send({ error: "Barcode not found" });
+      invalidatePosBootstrapCache();
       return updated;
     }
   );
@@ -746,6 +759,7 @@ export async function catalogRoutes(app: FastifyInstance) {
       if (outcome.errorStatus) {
         return reply.status(outcome.errorStatus).send({ error: outcome.error });
       }
+      invalidatePosBootstrapCache();
       return { deleted: true, barcodeId };
     }
   );
@@ -1084,6 +1098,7 @@ export async function catalogRoutes(app: FastifyInstance) {
 
       if (imported > 0) {
         invalidateEmbeddingCache();
+        invalidatePosBootstrapCache();
       }
 
       await db.insert(auditLogs).values({
@@ -1270,6 +1285,7 @@ ${buildZplBarcodeCommand(r.barcode)}
         return reply.status(404).send({ error: "Product not found." });
       }
 
+      invalidatePosBootstrapCache();
       return { product: updated };
     }
   );

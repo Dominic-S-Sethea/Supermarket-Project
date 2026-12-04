@@ -114,6 +114,8 @@ async function main() {
   const stressNodeEnv = process.env.STRESS_NODE_ENV ?? "production";
   const stressAuthSecret =
     process.env.AUTH_SECRET || "stress-test-auth-secret-minimum-thirty-two-characters-long";
+  const stressFiscalSecret =
+    process.env.FISCAL_SIGNING_SECRET || "stress-test-fiscal-signing-secret-32chars-min";
   const serverProc = spawn("node", [path.join(repoRoot, "apps/api/dist/server.js")], {
     cwd: path.join(repoRoot, "apps/api"),
     env: {
@@ -122,6 +124,7 @@ async function main() {
       HOST: "127.0.0.1",
       NODE_ENV: stressNodeEnv,
       AUTH_SECRET: stressAuthSecret,
+      FISCAL_SIGNING_SECRET: stressFiscalSecret,
       COOKIE_SECURE: "false",
       DATABASE_URL,
       LOG_LEVEL: "warn",
@@ -137,6 +140,7 @@ async function main() {
   const createdSaleIds = [];
   let syntheticBatchId = null;
   let originalBatchesSnapshot = [];
+  let originalLocationBalancesSnapshot = [];
   let stressCouponId = null;
 
   try {
@@ -194,6 +198,12 @@ async function main() {
       [hotProduct.id]
     );
     originalBatchesSnapshot = snapRes.rows;
+
+    const locSnapRes = await pool.query(
+      "SELECT id, quantity FROM location_stock_balances WHERE product_id = $1",
+      [hotProduct.id]
+    );
+    originalLocationBalancesSnapshot = locSnapRes.rows;
 
     // Insert earliest non-expired FEFO batch with qty_remaining = 35 so 40 concurrent 1-unit sales exhaust it cleanly
     const batchInsert = await pool.query(
@@ -403,8 +413,13 @@ async function main() {
         await pool.query("DELETE FROM loyalty_ledger WHERE sale_id = ANY($1::uuid[])", [createdSaleIds]);
         await pool.query("DELETE FROM sale_payments WHERE sale_id = ANY($1::uuid[])", [createdSaleIds]);
         await pool.query("DELETE FROM sale_lines WHERE sale_id = ANY($1::uuid[])", [createdSaleIds]);
+        await pool.query(
+          "DELETE FROM fiscal_journal_entries WHERE sale_id = ANY($1::uuid[]) OR original_sale_id = ANY($1::uuid[])",
+          [createdSaleIds]
+        );
         await pool.query("DELETE FROM sales WHERE id = ANY($1::uuid[])", [createdSaleIds]);
       }
+      await pool.query("DELETE FROM low_stock_alerts WHERE trigger_ref LIKE 'STRESS-%'");
       if (syntheticBatchId) {
         await pool.query("DELETE FROM inventory_batches WHERE id = $1", [syntheticBatchId]);
       }
@@ -413,6 +428,12 @@ async function main() {
           "UPDATE inventory_batches SET qty_remaining = $1, status = $2 WHERE id = $3",
           [b.qty_remaining, b.status, b.id]
         );
+      }
+      for (const lb of originalLocationBalancesSnapshot) {
+        await pool.query("UPDATE location_stock_balances SET quantity = $1 WHERE id = $2", [
+          lb.quantity,
+          lb.id,
+        ]);
       }
       console.log(`[cleanup] Removed ${createdSaleIds.length} stress sales & restored original FEFO batches.`);
     } catch (cleanErr) {

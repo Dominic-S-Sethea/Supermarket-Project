@@ -350,25 +350,37 @@ def run_abc_xyz_and_forecasts(
     return _run_abc_xyz_and_forecasts_impl(conn, supplier_lead_std)
 
 
+def compute_sellable_on_hand(book_qty: int, quarantine_qty: int) -> int:
+    """Compute sellable on-hand stock by subtracting quarantined stock, clamped >= 0."""
+    return max(0, int(book_qty) - max(0, int(quarantine_qty)))
+
+
 def _run_abc_xyz_and_forecasts_impl(
     conn: psycopg.Connection,
     supplier_lead_std: dict[str, float] | None = None,
 ) -> tuple[int, int]:
     t0 = time.perf_counter()
     with conn.cursor() as cur:
-        # Load active products + live on-hand stock + primary supplier case details
+        # Load active products + live sellable on-hand stock (excluding QUARANTINE) + primary supplier case details
         cur.execute("""
             WITH unfolded AS (
                 SELECT product_id, COALESCE(SUM(qty_delta), 0)::int AS delta
                 FROM stock_movements
                 WHERE folded = false
                 GROUP BY product_id
+            ),
+            quarantine AS (
+                SELECT lsb.product_id, COALESCE(SUM(GREATEST(0, lsb.quantity)), 0)::int AS qty
+                FROM location_stock_balances lsb
+                JOIN inventory_locations il ON il.id = lsb.location_id
+                WHERE il.location_type = 'quarantine' OR il.code = 'QUARANTINE'
+                GROUP BY lsb.product_id
             )
             SELECT
                 p.id::text,
                 COALESCE(p.unit_mode, 'each') AS unit_mode,
                 p.avg_cost_cents,
-                COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0) AS on_hand,
+                GREATEST(0, COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0) - COALESCE(q.qty, 0)) AS on_hand,
                 COALESCE(sp.case_qty, 24) AS case_qty,
                 COALESCE(sp.moq_cases, 1) AS moq_cases,
                 COALESCE(sp.lead_time_days, 3) AS lead_time_days,
@@ -377,6 +389,7 @@ def _run_abc_xyz_and_forecasts_impl(
             FROM products p
             LEFT JOIN stock_baselines sb ON sb.product_id = p.id
             LEFT JOIN unfolded u ON u.product_id = p.id
+            LEFT JOIN quarantine q ON q.product_id = p.id
             LEFT JOIN (
                 SELECT DISTINCT ON (product_id) product_id, supplier_id, case_qty, moq_cases, lead_time_days
                 FROM supplier_products
@@ -435,7 +448,7 @@ def _run_abc_xyz_and_forecasts_impl(
 
     for pid, unit_mode, avg_cost, on_hand, case_qty, moq_cases, lead_days, supplier_name, supplier_id in ranked:
         avg_cost_i = max(0, int(safe_float(avg_cost, default=0.0)))
-        on_hand_i = int(safe_float(on_hand, default=0.0))
+        on_hand_i = max(0, int(safe_float(on_hand, default=0.0, lo=0.0)))
         case_qty_i = max(1, int(safe_float(case_qty, default=24.0, lo=1.0)))
         moq_cases_i = max(1, int(safe_float(moq_cases, default=1.0, lo=1.0)))
         lead_days_i = max(1, int(safe_float(lead_days, default=3.0, lo=1.0)))
@@ -2000,6 +2013,7 @@ def compute_supplier_otif_metrics(deliveries: list[dict], expected_lead_days: in
     in_full_cnt = 0
     otif_cnt = 0
     cost_var_cnt = 0
+    cost_checked_cnt = 0
     lead_samples: list[float] = []
 
     for d in deliveries:
@@ -2018,13 +2032,15 @@ def compute_supplier_otif_metrics(deliveries: list[dict], expected_lead_days: in
             in_full_cnt += 1
         if is_on_time and is_in_full:
             otif_cnt += 1
-        if po_cost > 0 and abs(inv_cost - po_cost) > max(10, int(0.01 * po_cost)):
-            cost_var_cnt += 1
+        if po_cost > 0 and inv_cost > 0:
+            cost_checked_cnt += 1
+            if abs(inv_cost - po_cost) > max(10, int(0.01 * po_cost)):
+                cost_var_cnt += 1
 
     on_time_pct = round(100.0 * on_time_cnt / n, 1)
     in_full_pct = round(100.0 * in_full_cnt / n, 1)
     otif_pct = round(100.0 * otif_cnt / n, 1)
-    cost_var_pct = round(100.0 * cost_var_cnt / n, 1)
+    cost_var_pct = round(100.0 * cost_var_cnt / cost_checked_cnt, 1) if cost_checked_cnt > 0 else 0.0
     avg_lead = round(safe_float(float(np.mean(lead_samples)), default=float(safe_expected), lo=0.1), 2)
     std_lead = (
         round(max(0.25, safe_float(float(np.std(lead_samples, ddof=1)), default=fallback_std, lo=0.0)), 2)
@@ -2187,34 +2203,69 @@ def run_supplier_scorecards(conn: psycopg.Connection) -> dict[str, float]:
         sup_rows = cur.fetchall()
 
         cur.execute("""
-            WITH gl_agg AS (
-                SELECT gl.grn_id, SUM(gl.paid_cases)::int AS paid_cases
+            WITH pol_agg AS (
+                SELECT
+                    pol.po_id,
+                    COALESCE(SUM(pol.ordered_cases * pol.case_qty), 0)::int AS ordered_units,
+                    COALESCE(SUM(pol.line_total_cents), 0)::bigint AS po_line_cost_cents
+                FROM purchase_order_lines pol
+                GROUP BY pol.po_id
+            ),
+            gl_agg AS (
+                SELECT
+                    gl.grn_id,
+                    COALESCE(SUM(gl.paid_cases * gl.case_qty + gl.loose_units), 0)::int AS received_units,
+                    COALESCE(SUM(gl.invoice_line_total_cents), 0)::bigint AS line_invoice_cents
                 FROM grn_lines gl
                 JOIN goods_receipts gr_f ON gr_f.id = gl.grn_id
                 WHERE gr_f.received_at >= now() - interval '90 days'
                 GROUP BY gl.grn_id
+            ),
+            inv_agg AS (
+                SELECT
+                    si.po_id,
+                    COALESCE(SUM(si.total_billed_cents), 0)::bigint AS total_billed_cents
+                FROM supplier_invoices si
+                WHERE si.po_id IS NOT NULL
+                  AND si.payment_status <> 'rejected'
+                GROUP BY si.po_id
             )
             SELECT
                 gr.supplier_id::text,
                 GREATEST(0.2, EXTRACT(EPOCH FROM (MAX(gr.received_at) - po.created_at)) / 86400.0)::float AS lead_days,
-                COALESCE(po.total_cases, 0)::int AS ordered_cases,
-                COALESCE(SUM(gl_agg.paid_cases), 0)::int AS received_cases,
-                COALESCE(po.estimated_cost_cents, 0)::bigint AS po_cost_cents,
-                COALESCE(SUM(gr.total_invoice_cents), 0)::bigint AS inv_cost_cents
+                COALESCE(pol_agg.ordered_units, 0)::int AS ordered_units,
+                COALESCE(SUM(gl_agg.received_units), 0)::int AS received_units,
+                COALESCE(NULLIF(po.estimated_cost_cents, 0), pol_agg.po_line_cost_cents, 0)::bigint AS po_cost_cents,
+                CASE
+                    WHEN COALESCE(inv_agg.total_billed_cents, 0) > 0 THEN inv_agg.total_billed_cents
+                    ELSE COALESCE(SUM(
+                        CASE
+                            WHEN gr.receipt_mode = 'blind_dock' THEN 0
+                            WHEN COALESCE(gl_agg.line_invoice_cents, 0) > 0 THEN gl_agg.line_invoice_cents
+                            ELSE COALESCE(gr.total_invoice_cents, 0)
+                        END
+                    ), 0)
+                END::bigint AS inv_cost_cents
             FROM goods_receipts gr
             JOIN purchase_orders po ON po.id = gr.po_id
+            LEFT JOIN pol_agg ON pol_agg.po_id = po.id
             LEFT JOIN gl_agg ON gl_agg.grn_id = gr.id
+            LEFT JOIN inv_agg ON inv_agg.po_id = po.id
             WHERE gr.received_at >= now() - interval '90 days'
               AND gr.po_id IS NOT NULL
-            GROUP BY gr.supplier_id, gr.po_id, po.created_at, po.total_cases, po.estimated_cost_cents
+            GROUP BY gr.supplier_id, gr.po_id, po.created_at, pol_agg.ordered_units, pol_agg.po_line_cost_cents, po.estimated_cost_cents, inv_agg.total_billed_cents
             UNION ALL
             SELECT
                 gr.supplier_id::text,
                 3.0::float AS lead_days,
-                0::int AS ordered_cases,
-                COALESCE(gl_agg.paid_cases, 0)::int AS received_cases,
+                0::int AS ordered_units,
+                COALESCE(gl_agg.received_units, 0)::int AS received_units,
                 0::bigint AS po_cost_cents,
-                gr.total_invoice_cents::bigint AS inv_cost_cents
+                CASE
+                    WHEN gr.receipt_mode = 'blind_dock' THEN 0
+                    WHEN COALESCE(gl_agg.line_invoice_cents, 0) > 0 THEN gl_agg.line_invoice_cents
+                    ELSE COALESCE(gr.total_invoice_cents, 0)
+                END::bigint AS inv_cost_cents
             FROM goods_receipts gr
             LEFT JOIN gl_agg ON gl_agg.grn_id = gr.id
             WHERE gr.received_at >= now() - interval '90 days'
@@ -2247,11 +2298,11 @@ def run_supplier_scorecards(conn: psycopg.Connection) -> dict[str, float]:
         po_cnt_map = {str(r[0]): int(r[1]) for r in cur.fetchall()}
 
     by_sup: dict[str, list[dict]] = defaultdict(list)
-    for sup_id, lead_days, ord_cases, rec_cases, po_cost, inv_cost in delivery_rows:
+    for sup_id, lead_days, ord_units, rec_units, po_cost, inv_cost in delivery_rows:
         by_sup[str(sup_id)].append({
             "lead_days": safe_float(lead_days, default=3.0, lo=0.1),
-            "ordered_units": int(ord_cases),
-            "received_units": int(rec_cases),
+            "ordered_units": int(ord_units),
+            "received_units": int(rec_units),
             "po_cost_cents": int(po_cost),
             "invoice_cost_cents": int(inv_cost),
         })
@@ -2321,6 +2372,13 @@ def run_phantom_and_markdowns(conn: psycopg.Connection) -> tuple[int, int]:
                     WHERE folded = false
                     GROUP BY product_id
                 ),
+                quarantine AS (
+                    SELECT lsb.product_id, COALESCE(SUM(GREATEST(0, lsb.quantity)), 0)::int AS qty
+                    FROM location_stock_balances lsb
+                    JOIN inventory_locations il ON il.id = lsb.location_id
+                    WHERE il.location_type = 'quarantine' OR il.code = 'QUARANTINE'
+                    GROUP BY lsb.product_id
+                ),
                 last_sale AS (
                     SELECT sl.product_id, MAX(s.sold_at) AS max_sold_at
                     FROM sale_lines sl
@@ -2339,7 +2397,7 @@ def run_phantom_and_markdowns(conn: psycopg.Connection) -> tuple[int, int]:
                 SELECT
                     p.id::text,
                     COALESCE(p.unit_mode, 'each') AS unit_mode,
-                    COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0) AS on_hand,
+                    GREATEST(0, COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0) - COALESCE(q.qty, 0)) AS on_hand,
                     COALESCE(abc.avg_daily_units, 0)::float AS avg_daily_units,
                     COALESCE(EXTRACT(EPOCH FROM (now() - ls.max_sold_at)) / 86400.0, 25.0)::float AS days_since,
                     COALESCE(vr.vr_ratio, 0.0)::float AS vr_ratio,
@@ -2347,11 +2405,12 @@ def run_phantom_and_markdowns(conn: psycopg.Connection) -> tuple[int, int]:
                 FROM products p
                 LEFT JOIN stock_baselines sb ON sb.product_id = p.id
                 LEFT JOIN unfolded u ON u.product_id = p.id
+                LEFT JOIN quarantine q ON q.product_id = p.id
                 LEFT JOIN analytics_abc_xyz abc ON abc.product_id = p.id
                 LEFT JOIN last_sale ls ON ls.product_id = p.id
                 LEFT JOIN vr ON vr.product_id = p.id
                 WHERE p.active = true
-                  AND (COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0)) >= 3
+                  AND GREATEST(0, COALESCE(sb.quantity, 0) + COALESCE(u.delta, 0) - COALESCE(q.qty, 0)) >= 3
                   AND COALESCE(abc.avg_daily_units, 0) >= 0.25
             """)
             cand_rows = cur.fetchall()
@@ -3048,6 +3107,13 @@ def validate_pipeline_data_quality(conn: psycopg.Connection) -> tuple[bool, list
     return dq_passed, checks
 
 
+ANALYTICS_PIPELINE_ADVISORY_LOCK_KEY = 72839105
+
+
+class PipelineBusyError(RuntimeError):
+    """Raised when another analytics pipeline run already holds the PostgreSQL advisory lock."""
+
+
 def run_pipeline() -> dict[str, object]:
     started_at = datetime.now(timezone.utc)
     t_total = time.perf_counter()
@@ -3066,54 +3132,32 @@ def run_pipeline() -> dict[str, object]:
 
     conn_options = f"-c statement_timeout={STATEMENT_TIMEOUT_MS} -c lock_timeout={LOCK_TIMEOUT_MS}"
     with psycopg.connect(**pg_kwargs, autocommit=True, connect_timeout=10, options=conn_options) as conn:  # type: ignore[arg-type]
+        acquired = False
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (ANALYTICS_PIPELINE_ADVISORY_LOCK_KEY,))
+            lock_row = cur.fetchone()
+            acquired = bool(lock_row and lock_row[0])
+        if not acquired:
+            log_event("pipeline_busy", lock_key=ANALYTICS_PIPELINE_ADVISORY_LOCK_KEY)
+            raise PipelineBusyError("Another analytics recompute is already in progress.")
         try:
-            store_tz = configure_session_timezone(conn)
-            log_event("session_timezone", timezone=store_tz)
-            supplier_std_map = _run_stage("supplier_scorecards", lambda: run_supplier_scorecards(conn))
-            _run_stage("abc_xyz_and_forecasts", lambda: run_abc_xyz_and_forecasts(conn, supplier_std_map))
-            _run_stage("market_basket", lambda: run_market_basket(conn))
-            _run_stage("loss_prevention_anomalies", lambda: run_loss_prevention_anomalies(conn))
-            _run_stage("shift_diagnostics", lambda: run_shift_diagnostics(conn))
-            _run_stage("phantom_and_markdowns", lambda: run_phantom_and_markdowns(conn))
-            _run_stage("loyalty_staffing_and_tasks", lambda: run_loyalty_staffing_and_tasks(conn))
-            _run_stage("promo_roi_attribution", lambda: run_promo_roi_attribution(conn))
-            dq_passed, dq_checks = _run_stage(
-                "data_quality_contracts", lambda: validate_pipeline_data_quality(conn)
-            )
-            finished_at = datetime.now(timezone.utc)
-            elapsed_total = round(time.perf_counter() - t_total, 3)
-            run_status = "ok" if dq_passed else "dq_failed"
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO analytics_pipeline_runs (
-                          started_at, finished_at, elapsed_sec, status, stages_json, dq_passed, dq_checks_json
-                        ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)
-                        """,
-                        (
-                            started_at,
-                            finished_at,
-                            elapsed_total,
-                            run_status,
-                            safe_json_dumps(stages),
-                            dq_passed,
-                            safe_json_dumps(dq_checks),
-                        ),
-                    )
-                    # Keep latest 50 telemetry records bounded for idempotency
-                    cur.execute("""
-                        DELETE FROM analytics_pipeline_runs
-                        WHERE id NOT IN (
-                          SELECT id FROM analytics_pipeline_runs
-                          ORDER BY finished_at DESC
-                          LIMIT 50
-                        )
-                    """)
-        except Exception as exc:
-            finished_at = datetime.now(timezone.utc)
-            elapsed_total = round(time.perf_counter() - t_total, 3)
             try:
+                store_tz = configure_session_timezone(conn)
+                log_event("session_timezone", timezone=store_tz)
+                supplier_std_map = _run_stage("supplier_scorecards", lambda: run_supplier_scorecards(conn))
+                _run_stage("abc_xyz_and_forecasts", lambda: run_abc_xyz_and_forecasts(conn, supplier_std_map))
+                _run_stage("market_basket", lambda: run_market_basket(conn))
+                _run_stage("loss_prevention_anomalies", lambda: run_loss_prevention_anomalies(conn))
+                _run_stage("shift_diagnostics", lambda: run_shift_diagnostics(conn))
+                _run_stage("phantom_and_markdowns", lambda: run_phantom_and_markdowns(conn))
+                _run_stage("loyalty_staffing_and_tasks", lambda: run_loyalty_staffing_and_tasks(conn))
+                _run_stage("promo_roi_attribution", lambda: run_promo_roi_attribution(conn))
+                dq_passed, dq_checks = _run_stage(
+                    "data_quality_contracts", lambda: validate_pipeline_data_quality(conn)
+                )
+                finished_at = datetime.now(timezone.utc)
+                elapsed_total = round(time.perf_counter() - t_total, 3)
+                run_status = "ok" if dq_passed else "dq_failed"
                 with conn.transaction():
                     with conn.cursor() as cur:
                         cur.execute(
@@ -3126,23 +3170,60 @@ def run_pipeline() -> dict[str, object]:
                                 started_at,
                                 finished_at,
                                 elapsed_total,
-                                "error",
+                                run_status,
                                 safe_json_dumps(stages),
-                                False,
-                                safe_json_dumps([
-                                    {
-                                        "name": "pipeline_execution",
-                                        "passed": False,
-                                        "observed": str(exc)[:300],
-                                        "expected": "All stages complete without error",
-                                    }
-                                ]),
+                                dq_passed,
+                                safe_json_dumps(dq_checks),
                             ),
                         )
+                        # Keep latest 50 telemetry records bounded for idempotency
+                        cur.execute("""
+                            DELETE FROM analytics_pipeline_runs
+                            WHERE id NOT IN (
+                              SELECT id FROM analytics_pipeline_runs
+                              ORDER BY finished_at DESC
+                              LIMIT 50
+                            )
+                        """)
+            except Exception as exc:
+                finished_at = datetime.now(timezone.utc)
+                elapsed_total = round(time.perf_counter() - t_total, 3)
+                try:
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                INSERT INTO analytics_pipeline_runs (
+                                  started_at, finished_at, elapsed_sec, status, stages_json, dq_passed, dq_checks_json
+                                ) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)
+                                """,
+                                (
+                                    started_at,
+                                    finished_at,
+                                    elapsed_total,
+                                    "error",
+                                    safe_json_dumps(stages),
+                                    False,
+                                    safe_json_dumps([
+                                        {
+                                            "name": "pipeline_execution",
+                                            "passed": False,
+                                            "observed": str(exc)[:300],
+                                            "expected": "All stages complete without error",
+                                        }
+                                    ]),
+                                ),
+                            )
+                except Exception:
+                    pass
+                log_event("pipeline_error", error=str(exc)[:300], elapsed_s=elapsed_total)
+                raise
+        finally:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (ANALYTICS_PIPELINE_ADVISORY_LOCK_KEY,))
             except Exception:
                 pass
-            log_event("pipeline_error", error=str(exc)[:300], elapsed_s=elapsed_total)
-            raise
 
     log_event(
         "pipeline_complete",
@@ -3176,8 +3257,10 @@ def create_worker_server(
     token = (
         worker_token if worker_token is not None else os.environ.get("ANALYTICS_WORKER_TOKEN", "")
     ).strip()
+    is_loopback_bind = bind_host.strip().lower() in ("127.0.0.1", "localhost", "::1")
     allow_unauth_dev = (
         not token
+        and is_loopback_bind
         and os.environ.get("ANALYTICS_ALLOW_UNAUTHENTICATED_DEV", "").strip().lower() == "true"
     )
     execute_pipeline = pipeline_fn or run_pipeline
@@ -3226,6 +3309,11 @@ def create_worker_server(
                 summary = execute_pipeline()
                 status = 200 if summary.get("ok") else 500
                 self._send_json(status, summary)
+            except PipelineBusyError:
+                self._send_json(
+                    409,
+                    {"ok": False, "error": "An analytics recompute is already in progress."},
+                )
             except Exception as exc:  # noqa: BLE001
                 log_event("worker_recompute_error", error=str(exc))
                 self._send_json(500, {"ok": False, "error": "Analytics pipeline failed."})
@@ -3269,7 +3357,11 @@ def main() -> None:
     if "--serve" in sys.argv[1:]:
         serve_worker()
         return
-    summary = run_pipeline()
+    try:
+        summary = run_pipeline()
+    except PipelineBusyError as exc:
+        log_event("pipeline_busy_exit", error=str(exc))
+        sys.exit(2)
     if not summary.get("dq_passed"):
         sys.exit(1)
 

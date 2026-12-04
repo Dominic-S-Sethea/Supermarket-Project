@@ -13,7 +13,6 @@ import {
   subscribeCfdState,
   type CfdStatePayload,
 } from "../lib/cfdChannel";
-import { useSpatial3DPanels } from "../lib/spatial3d";
 import { useTheme } from "../lib/theme";
 
 const DEFAULT_IDLE_STATE: CfdStatePayload = {
@@ -38,12 +37,24 @@ const DEFAULT_IDLE_STATE: CfdStatePayload = {
 };
 
 export function CustomerDisplayView() {
-  useSpatial3DPanels();
   const { theme, setTheme } = useTheme();
   const [state, setState] = useState<CfdStatePayload>(
     () => readCfdState() ?? DEFAULT_IDLE_STATE
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const prevPosActive = root.dataset.posActive;
+    root.dataset.posActive = "true";
+    return () => {
+      if (prevPosActive === undefined) {
+        delete root.dataset.posActive;
+      } else {
+        root.dataset.posActive = prevPosActive;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     document.title = `${state.storeName} — Customer Display`;
@@ -84,7 +95,7 @@ export function CustomerDisplayView() {
       : 0;
 
   return (
-    <div className="cfd-shell">
+    <div className="cfd-shell" data-pos-clarity="true" data-cursor-ignore="true">
       <header className="cfd-topbar">
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <div className="brand-mark" aria-hidden="true">

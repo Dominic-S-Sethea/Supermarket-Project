@@ -433,7 +433,7 @@ describe("WP-5 Checkout, QR resilience, A11y & lifecycle controls", () => {
         />
       </div>
     );
-    expect(document.activeElement).toBe(screen.getByPlaceholderText(/Scan EAN-13/i));
+    expect(document.activeElement).toBe(screen.getByPlaceholderText(/Scan barcode or enter PLU/i));
 
     render(<PosTerminalView isActive={true} />);
     await waitFor(() => {

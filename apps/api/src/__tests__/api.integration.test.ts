@@ -4,7 +4,7 @@ import {
   generateUuidV7,
   parseEmvQrTlv,
 } from "@supermarket/shared";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { executeCopilotTool } from "../ai/tools.js";
 import { buildApp } from "../app.js";
@@ -19,6 +19,7 @@ import {
   auditLogs,
   customers,
   db,
+  fiscalJournalEntries,
   goodsReceipts,
   grnLines,
   grnVariances,
@@ -46,6 +47,8 @@ import {
   stockMovements,
   storeFootfall,
   storeTasks,
+  storedValueAccounts,
+  storedValueLedger,
   supervisorOverrides,
   targetedCoupons,
   userSessions,
@@ -55,6 +58,16 @@ import { SESSION_COOKIE_NAME, verifySessionToken } from "../plugins/auth.js";
 
 async function cleanupSales(ids: string[]) {
   if (ids.length === 0) return;
+  await db
+    .delete(fiscalJournalEntries)
+    .where(
+      or(
+        inArray(fiscalJournalEntries.saleId, ids),
+        inArray(fiscalJournalEntries.originalSaleId, ids)
+      )
+    );
+  await db.delete(storedValueLedger).where(inArray(storedValueLedger.saleId, ids));
+  await db.delete(storedValueAccounts).where(inArray(storedValueAccounts.issuedSaleId, ids));
   await db.delete(stockMovements).where(inArray(stockMovements.refId, ids));
   await db.delete(saleLines).where(inArray(saleLines.saleId, ids));
   await db.delete(salePayments).where(inArray(salePayments.saleId, ids));
@@ -755,8 +768,9 @@ describe("SupermarketOS API integration (against live PostgreSQL 3,120-SKU DB)",
         payload: { registerCode: "REG-TEST-SHIFT", blindCountedCashCents: 25000 },
       });
       expect(closeRes.statusCode).toBe(200);
-      expect(closeRes.json().expectedCashCents).toBe(25000);
-      expect(closeRes.json().varianceCents).toBe(0);
+      expect(closeRes.json().blindCountedCashCents).toBe(25000);
+      expect(closeRes.json().expectedCashCents).toBeUndefined();
+      expect(closeRes.json().varianceCents).toBeUndefined();
     } finally {
       if (shiftId) {
         await db.delete(posShifts).where(eq(posShifts.id, shiftId));

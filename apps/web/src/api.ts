@@ -1,3 +1,5 @@
+import { trackUxEvent } from "./lib/uxTracker.ts";
+
 export class ApiError extends Error {
   readonly status: number;
   readonly method: string;
@@ -70,6 +72,15 @@ export function formatApiErrorPayload(
     : `${method} ${path} failed (${status})`;
 }
 
+function normalizeTelemetryApiTarget(method: string, path: string): string {
+  const cleanPath = path.split("?")[0] ?? path;
+  const normalizedPath = cleanPath.replace(
+    /\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/gi,
+    "/:id"
+  );
+  return `${method.toUpperCase()} ${normalizedPath}`.slice(0, 120);
+}
+
 async function handleResponse<T>(res: Response, method: string, path: string): Promise<T> {
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -82,6 +93,25 @@ async function handleResponse<T>(res: Response, method: string, path: string): P
       !path.startsWith("/api/auth/change-pin")
     ) {
       unauthorizedHandler();
+    }
+    const cleanPath = path.split("?")[0] ?? path;
+    if (
+      !cleanPath.startsWith("/api/telemetry/") &&
+      cleanPath !== "/api/telemetry" &&
+      !cleanPath.startsWith("/api/auth/me") &&
+      !cleanPath.startsWith("/api/auth/logout") &&
+      !cleanPath.startsWith("/api/auth/login")
+    ) {
+      try {
+        trackUxEvent({
+          eventType: "ui_error",
+          targetId: normalizeTelemetryApiTarget(method, path),
+          statusCode: res.status,
+          errorCode: `http_${res.status}`,
+        });
+      } catch {
+        // never let telemetry failures mask API errors
+      }
     }
     throw new ApiError(formatApiErrorPayload(text, res.status, method, path), res.status, method, path);
   }

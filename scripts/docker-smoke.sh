@@ -11,13 +11,18 @@ set -euo pipefail
 PG_CONTAINER="${PG_CONTAINER:-supermarket-os-postgres}"
 PG_USER="${POSTGRES_USER:-supermarket}"
 PG_PASS="${POSTGRES_PASSWORD:-supermarket_dev_password}"
-PG_DB="${POSTGRES_DB:-supermarket_os}"
+PG_DB="${POSTGRES_DB:-supermarket_os_test}"
+if [[ "$PG_DB" == "supermarket_os" && "${ALLOW_SMOKE_ON_DEV_DB:-0}" != "1" ]]; then
+  echo "[docker-smoke] ERROR: Refusing to run smoke test against live dev DB '${PG_DB}'. Use supermarket_os_test or set ALLOW_SMOKE_ON_DEV_DB=1." >&2
+  exit 1
+fi
 NET_NAME="smos_smoke_net_$$"
 API_CTR="smos_smoke_api_$$"
 WEB_CTR="smos_smoke_web_$$"
 ANALYTICS_CTR="smos_smoke_analytics_$$"
 HOST_PORT="${SMOKE_WEB_PORT:-18080}"
 SMOKE_SECRET="supermarket-os-docker-smoke-secret-2026-xyz987654"
+SMOKE_FISCAL_SECRET="supermarket-os-docker-fiscal-secret-2026-xyz987654"
 SMOKE_WORKER_TOKEN="supermarket-os-worker-smoke-token-2026"
 
 cleanup() {
@@ -55,10 +60,12 @@ docker run -d --name "$API_CTR" \
   -e PORT=4000 \
   -e DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@postgres:5432/${PG_DB}" \
   -e AUTH_SECRET="$SMOKE_SECRET" \
+  -e FISCAL_SIGNING_SECRET="$SMOKE_FISCAL_SECRET" \
   -e CORS_ORIGINS="http://127.0.0.1:${HOST_PORT},http://localhost:${HOST_PORT}" \
   -e ENABLE_OPENAPI_DOCS=true \
   -e ANALYTICS_WORKER_URL="http://analytics:8090" \
   -e ANALYTICS_WORKER_TOKEN="$SMOKE_WORKER_TOKEN" \
+  -e MCP_ENABLED=false \
   supermarket-os-api:verify >/dev/null
 
 echo "[docker-smoke] Starting unprivileged Nginx Web container (${WEB_CTR} -> 127.0.0.1:${HOST_PORT})..."
@@ -121,7 +128,8 @@ METRICS_OUT=$(curl -sf "http://127.0.0.1:${HOST_PORT}/api/metrics" -H "Authoriza
 echo "$METRICS_OUT" | grep -q "http_requests_total"
 echo "$METRICS_OUT" | grep -q "http_route_request_duration_ms_bucket"
 echo "$METRICS_OUT" | grep -q "supermarket_pos_reversals_total"
-echo "$METRICS_OUT" | grep -q "supermarket_sse_active_streams"
+echo "$METRICS_OUT" | grep -q 'supermarket_sse_active_streams{stream="ai_copilot"}'
+echo "$METRICS_OUT" | grep -q 'supermarket_sse_active_streams{stream="stock_events"}'
 echo "$METRICS_OUT" | grep -q "supermarket_analytics_dq_passed"
 echo "$METRICS_OUT" | grep -q "pg_pool_connections"
 echo "  ✓ GET /api/metrics -> cardinality-bounded Prometheus telemetry verified"

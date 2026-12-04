@@ -33,14 +33,21 @@ test.describe("SupermarketOS Full-Stack E2E Smoke Suite", () => {
     await expect(page.locator("#nav-admin")).toBeVisible();
     await logout(page);
 
-    // Accountant: sees Overview, Loyalty, Shift Diagnostics, ABC-LP, Forecasting & Governance (NO POS/Catalog/Ops/AI/Staff Users)
+    // Accountant: sees Overview, Operations (AP/POs/Transfers/Low-Stock/Suppliers only), Loyalty, Analytics & Governance (NO POS/Catalog/AI/Staff Users/Warehouse Receiving)
     await loginAs(page, "accountant", "4444");
     await expect(page.locator("#nav-overview")).toBeVisible();
+    await expect(page.locator("#nav-operations")).toBeVisible();
     await expect(page.locator("#nav-admin")).toBeVisible();
     await expect(page.locator("#nav-pos")).toHaveCount(0);
     await expect(page.locator("#nav-catalog")).toHaveCount(0);
-    await expect(page.locator("#nav-operations")).toHaveCount(0);
     await expect(page.locator("#open-ai-copilot-btn")).toHaveCount(0);
+    await page.click("#nav-operations");
+    await expect(page.locator("#ops-subtab-ap")).toBeVisible();
+    await expect(page.locator("#ops-subtab-orders")).toBeVisible();
+    await expect(page.locator("#ops-subtab-receiving")).toHaveCount(0);
+    await expect(page.locator("#ops-subtab-production")).toHaveCount(0);
+    await expect(page.locator("#ops-subtab-shelf")).toHaveCount(0);
+    await expect(page.locator("#ops-subtab-tasks")).toHaveCount(0);
     await page.click("#nav-admin");
     await expect(page.locator("#admin-subtab-audit")).toBeVisible();
     await expect(page.locator("#admin-subtab-reconciliation")).toBeVisible();

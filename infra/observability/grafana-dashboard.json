@@ -94,12 +94,16 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "Active AI SSE Streams",
+      "title": "Active SSE Streams",
       "gridPos": { "x": 12, "y": 16, "w": 6, "h": 5 },
       "targets": [
         {
-          "expr": "supermarket_sse_active_streams",
-          "legendFormat": "Active SSE"
+          "expr": "supermarket_sse_active_streams{stream=\"ai_copilot\"}",
+          "legendFormat": "AI Copilot SSE"
+        },
+        {
+          "expr": "supermarket_sse_active_streams{stream=\"stock_events\"}",
+          "legendFormat": "Stock Events SSE"
         }
       ]
     },

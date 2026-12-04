@@ -428,6 +428,7 @@ export async function aiRoutes(app: FastifyInstance) {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store, no-cache, private, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
       "X-Request-Id": req.correlationId || generateUuidV7(),
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
@@ -435,7 +436,7 @@ export async function aiRoutes(app: FastifyInstance) {
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
       "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     };
-    if (req.protocol === "https") {
+    if (req.protocol === "https" || (env.isProduction && env.cookieSecure)) {
       headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
     }
     if (origin && app.allowedOrigins.has(origin)) {
@@ -444,7 +445,7 @@ export async function aiRoutes(app: FastifyInstance) {
       headers.Vary = "Origin";
     }
     rawRes.writeHead(200, headers);
-    const finishSseMetric = registerActiveSseResponse(rawRes);
+    const finishSseMetric = registerActiveSseResponse(rawRes, "ai_copilot");
 
     let clientClosed = false;
     let streamOutcome: "completed" | "error" | "aborted" = "completed";

@@ -139,9 +139,18 @@ fn is_combining_mark(c: char) -> bool {
             | 0x0E31
             | 0x0E34..=0x0E3A
             | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECD
             | 0x17B4..=0x17D3
             | 0x17DD
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200D
+            | 0x20D0..=0x20FF
             | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
     )
 }
 
@@ -150,12 +159,46 @@ fn is_wide_char(c: char) -> bool {
     matches!(
         u,
         0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
             | 0x2E80..=0x9FFF
             | 0xAC00..=0xD7A3
             | 0xF900..=0xFAFF
             | 0xFE10..=0xFE6F
             | 0xFF00..=0xFF60
             | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FA1F
     )
 }
 
@@ -172,10 +215,16 @@ pub fn char_display_width(c: char) -> usize {
 
 /// Truncate text to fit within `max_cols` terminal/thermal monospace columns without splitting wide glyphs.
 pub fn truncate_display_width(input: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
     let mut width = 0usize;
     let mut out = String::new();
     for c in input.chars() {
         let w = char_display_width(c);
+        if w == 0 && out.is_empty() {
+            continue;
+        }
         if width + w > max_cols {
             break;
         }
@@ -186,16 +235,24 @@ pub fn truncate_display_width(input: &str, max_cols: usize) -> String {
 }
 
 fn format_receipt_row(left: &str, right: &str, total_cols: usize) -> String {
+    if total_cols == 0 {
+        return "\n".to_string();
+    }
     let clean_right = truncate_display_width(
         &normalize_escpos_text(right),
         total_cols.saturating_sub(2),
     );
     let right_cols: usize = clean_right.chars().map(char_display_width).sum();
-    let max_left_cols = total_cols.saturating_sub(right_cols + 1);
+    let max_left_cols = total_cols.saturating_sub(right_cols.saturating_add(1));
     let trimmed_left = truncate_display_width(&normalize_escpos_text(left), max_left_cols);
     let left_cols: usize = trimmed_left.chars().map(char_display_width).sum();
     let pad = total_cols.saturating_sub(left_cols + right_cols).max(1);
-    format!("{trimmed_left}{}{clean_right}\n", " ".repeat(pad))
+    let clamped_pad = if left_cols + right_cols >= total_cols { 0 } else { pad };
+    if clamped_pad == 0 {
+        format!("{trimmed_left}{clean_right}\n")
+    } else {
+        format!("{trimmed_left}{}{clean_right}\n", " ".repeat(clamped_pad))
+    }
 }
 
 /// Standard raw/LPD/IPP thermal receipt printer TCP ports (Epson, Star, Xprinter, Bixolon).
@@ -251,8 +308,46 @@ pub fn validate_lan_printer_addr(addr: &str) -> Result<SocketAddr, String> {
 }
 
 /// Build an 80mm (48-char width) ESC/POS byte buffer ready to stream to TCP:9100 or USB.
+/// Enforces `MAX_RECEIPT_LINES` and `MAX_RECEIPT_BYTES` while preserving footer, paper cut, and optional drawer kick.
 pub fn build_escpos_receipt(receipt: &ReceiptPayload) -> Vec<u8> {
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    build_escpos_receipt_with_limit(receipt, MAX_RECEIPT_BYTES)
+}
+
+fn build_escpos_receipt_with_limit(receipt: &ReceiptPayload, max_bytes: usize) -> Vec<u8> {
+    let mut footer: Vec<u8> = Vec::with_capacity(320);
+    footer.extend_from_slice(b"------------------------------------------------\n");
+    footer.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "Promotions / Discount:",
+        &receipt.discount_formatted,
+        48,
+    )));
+    footer.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "Included Tax:",
+        &receipt.tax_formatted,
+        48,
+    )));
+    footer.extend_from_slice(BOLD_ON);
+    footer.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "TOTAL:",
+        &receipt.total_formatted,
+        48,
+    )));
+    footer.extend_from_slice(BOLD_OFF);
+    footer.extend_from_slice(&encode_cp858(&format_receipt_row(
+        "Tender:",
+        &receipt.payment_method,
+        48,
+    )));
+    footer.extend_from_slice(b"\n");
+    footer.extend_from_slice(ALIGN_CENTER);
+    footer.extend_from_slice(b"Thank you for shopping with us!\n\n\n");
+    footer.extend_from_slice(PAPER_CUT);
+
+    if receipt.open_cash_drawer {
+        footer.extend_from_slice(DRAWER_KICK_PULSE);
+    }
+
+    let mut buf: Vec<u8> = Vec::with_capacity(1024.min(max_bytes));
     buf.extend_from_slice(ESC_INIT);
     buf.extend_from_slice(SELECT_CODEPAGE_PC858);
     buf.extend_from_slice(ALIGN_CENTER);
@@ -283,6 +378,10 @@ pub fn build_escpos_receipt(receipt: &ReceiptPayload) -> Vec<u8> {
     buf.extend_from_slice(b"------------------------------------------------\n");
     buf.extend_from_slice(ALIGN_LEFT);
 
+    let max_body_bytes = max_bytes.saturating_sub(footer.len());
+    let trunc_notice = b"... (remaining items truncated)\n";
+    let mut truncated = receipt.lines.len() > MAX_RECEIPT_LINES;
+
     for line in receipt.lines.iter().take(MAX_RECEIPT_LINES) {
         let label = format!(
             "{}x {} ({})",
@@ -291,39 +390,27 @@ pub fn build_escpos_receipt(receipt: &ReceiptPayload) -> Vec<u8> {
             normalize_escpos_text(&line.pack_label)
         );
         let row = format_receipt_row(&label, &line.total_formatted, 48);
-        buf.extend_from_slice(&encode_cp858(&row));
+        let encoded_row = encode_cp858(&row);
+        if buf.len() + encoded_row.len() + trunc_notice.len() > max_body_bytes {
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&encoded_row);
     }
 
-    buf.extend_from_slice(b"------------------------------------------------\n");
-    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
-        "Promotions / Discount:",
-        &receipt.discount_formatted,
-        48,
-    )));
-    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
-        "Included Tax:",
-        &receipt.tax_formatted,
-        48,
-    )));
-    buf.extend_from_slice(BOLD_ON);
-    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
-        "TOTAL:",
-        &receipt.total_formatted,
-        48,
-    )));
-    buf.extend_from_slice(BOLD_OFF);
-    buf.extend_from_slice(&encode_cp858(&format_receipt_row(
-        "Tender:",
-        &receipt.payment_method,
-        48,
-    )));
-    buf.extend_from_slice(b"\n");
-    buf.extend_from_slice(ALIGN_CENTER);
-    buf.extend_from_slice(b"Thank you for shopping with us!\n\n\n");
-    buf.extend_from_slice(PAPER_CUT);
+    if truncated && buf.len() + trunc_notice.len() <= max_body_bytes {
+        buf.extend_from_slice(trunc_notice);
+    }
 
-    if receipt.open_cash_drawer {
-        buf.extend_from_slice(DRAWER_KICK_PULSE);
+    if buf.len() + footer.len() <= max_bytes {
+        buf.extend_from_slice(&footer);
+    } else {
+        let keep_body = max_bytes.saturating_sub(footer.len());
+        buf.truncate(keep_body);
+        buf.extend_from_slice(&footer);
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+        }
     }
     buf
 }
@@ -451,5 +538,61 @@ mod tests {
         assert!(row.contains("1x"));
         let cp_bytes = encode_cp858("Café 20°");
         assert_eq!(cp_bytes, vec![b'C', b'a', b'f', 0x82, b' ', b'2', b'0', 0xF8]);
+    }
+
+    #[test]
+    fn enforces_max_receipt_bytes_and_preserves_cut_and_drawer_kick() {
+        let lines = (0..600)
+            .map(|i| ReceiptLine {
+                name: format!("Very Long Supermarket Product Name #{i} Extra Description"),
+                pack_label: "12-Pack".to_string(),
+                qty: 1,
+                total_formatted: "$12.34".to_string(),
+            })
+            .collect();
+        let payload = ReceiptPayload {
+            store_name: "A".repeat(500),
+            receipt_no: "R".repeat(500),
+            cashier: "C".repeat(500),
+            timestamp: "2026-12-04 12:00".to_string(),
+            lines,
+            discount_formatted: "$0.00".to_string(),
+            tax_formatted: "$1.00".to_string(),
+            total_formatted: "$999.00".to_string(),
+            payment_method: "CASH".to_string(),
+            open_cash_drawer: true,
+        };
+
+        let bytes = build_escpos_receipt(&payload);
+        assert!(bytes.len() <= MAX_RECEIPT_BYTES);
+        assert!(bytes.starts_with(ESC_INIT));
+        assert!(bytes.ends_with(DRAWER_KICK_PULSE));
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("remaining items truncated"));
+
+        // Tighter byte budget still caps output and preserves PAPER_CUT + DRAWER_KICK_PULSE
+        let tight = build_escpos_receipt_with_limit(&payload, 2048);
+        assert!(tight.len() <= 2048);
+        assert!(tight.ends_with(DRAWER_KICK_PULSE));
+        let cut_plus_kick = [PAPER_CUT, DRAWER_KICK_PULSE].concat();
+        assert!(tight.ends_with(&cut_plus_kick));
+    }
+
+    #[test]
+    fn clamps_wide_unicode_and_small_column_widths_without_overflow() {
+        assert_eq!(truncate_display_width("ABC", 0), "");
+        assert_eq!(truncate_display_width("\u{0301}A", 0), "");
+        assert_eq!(truncate_display_width("🛒ABC", 3), "🛒A");
+        assert_eq!(truncate_display_width("🛒", 1), "");
+
+        for cols in [0usize, 1, 2, 4, 12, 48] {
+            let row = format_receipt_row("1x 🛒商品\u{0301}測試名称", "$123.45", cols);
+            let line = row.trim_end_matches('\n');
+            let display_cols: usize = line.chars().map(char_display_width).sum();
+            assert!(
+                display_cols <= cols,
+                "display_cols={display_cols} exceeded cols={cols} for row={row:?}"
+            );
+        }
     }
 }

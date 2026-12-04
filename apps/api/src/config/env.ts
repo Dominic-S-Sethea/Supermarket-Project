@@ -31,6 +31,7 @@ const EnvSchema = z.object({
   PGDATABASE: z.string().trim().optional(),
   AUTH_SECRET: z.string().trim().optional(),
   AUTH_SECRET_PREVIOUS: z.string().trim().optional(),
+  FISCAL_SIGNING_SECRET: z.string().trim().optional(),
   CORS_ORIGINS: z
     .string()
     .trim()
@@ -79,6 +80,9 @@ const EnvSchema = z.object({
     .refine(isValidIanaTimezone, { message: "STORE_TIMEZONE must be a valid IANA timezone." })
     .default("Asia/Phnom_Penh"),
   ENABLE_OPENAPI_DOCS: z.string().trim().optional(),
+  MCP_GATEWAY_SECRET: z.string().trim().optional(),
+  MCP_PROPOSAL_TOOLS_ENABLED: z.string().trim().optional(),
+  MCP_LP_TOOLS_ENABLED: z.string().trim().optional(),
   PG_POOL_MAX: z.coerce.number().int().min(2).max(100).default(20),
   PG_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
 });
@@ -153,6 +157,14 @@ const resolvedDatabaseUrl = resolveDatabaseUrl();
 
 const configuredSecret = rawEnv.AUTH_SECRET || undefined;
 const configuredPrevSecret = rawEnv.AUTH_SECRET_PREVIOUS || undefined;
+const configuredFiscalSecret = rawEnv.FISCAL_SIGNING_SECRET || undefined;
+const configuredMcpGatewaySecret = rawEnv.MCP_GATEWAY_SECRET || undefined;
+if (configuredFiscalSecret && configuredFiscalSecret.length < 32) {
+  throw new Error("FATAL: FISCAL_SIGNING_SECRET must be >= 32 characters when set.");
+}
+if (configuredMcpGatewaySecret && configuredMcpGatewaySecret.length < 32) {
+  throw new Error("FATAL: MCP_GATEWAY_SECRET must be >= 32 characters when set.");
+}
 if (strictSecretRequired) {
   if (
     !configuredSecret ||
@@ -169,6 +181,15 @@ if (strictSecretRequired) {
   ) {
     throw new Error(
       `FATAL: AUTH_SECRET_PREVIOUS must be >= 32 chars and non-legacy when set in NODE_ENV="${nodeEnv}".`
+    );
+  }
+  if (
+    !configuredFiscalSecret ||
+    configuredFiscalSecret.length < 32 ||
+    configuredFiscalSecret === LEGACY_INSECURE_SECRET
+  ) {
+    throw new Error(
+      `FATAL: FISCAL_SIGNING_SECRET must be set to a unique random string (>= 32 chars) when NODE_ENV="${nodeEnv}".`
     );
   }
 } else if (!configuredSecret && !isTest) {
@@ -242,6 +263,7 @@ export const env = {
   databaseUrl: resolvedDatabaseUrl,
   authSecret: configuredSecret || EPHEMERAL_DEV_SECRET,
   authSecretPrevious: rawEnv.AUTH_SECRET_PREVIOUS || null,
+  fiscalSigningSecret: configuredFiscalSecret || configuredSecret || EPHEMERAL_DEV_SECRET,
   corsOrigins: rawEnv.CORS_ORIGINS.split(",")
     .map((s) => s.trim())
     .filter(Boolean),
@@ -269,6 +291,9 @@ export const env = {
     rawEnv.ENABLE_OPENAPI_DOCS !== undefined
       ? rawEnv.ENABLE_OPENAPI_DOCS === "true"
       : !isProduction,
+  mcpGatewaySecret: configuredMcpGatewaySecret || null,
+  mcpProposalToolsEnabled: rawEnv.MCP_PROPOSAL_TOOLS_ENABLED === "true",
+  mcpLpToolsEnabled: rawEnv.MCP_LP_TOOLS_ENABLED === "true",
   pgPoolMax: rawEnv.PG_POOL_MAX,
   pgStatementTimeoutMs: rawEnv.PG_STATEMENT_TIMEOUT_MS,
 };

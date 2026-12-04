@@ -55,7 +55,7 @@ export const PosScanBar = memo(function PosScanBar({
         aria-invalid={invalid || undefined}
         aria-describedby={invalid && errorId ? errorId : undefined}
         className="input"
-        placeholder="Scan EAN-13 / GS1 barcode or enter PLU..."
+        placeholder="Scan barcode or enter PLU..."
         value={scanInput}
         disabled={inputDisabled}
         onChange={(e) => setScanInput(e.target.value)}

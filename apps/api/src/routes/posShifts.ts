@@ -423,6 +423,10 @@ export async function posShiftRoutes(app: FastifyInstance) {
       if (outcome.status !== 200) {
         return reply.status(outcome.status).send({ error: outcome.error });
       }
+      if (actor.role === "cashier") {
+        const { expectedCashCents: _e, varianceCents: _v, ...pub } = outcome.shift;
+        return pub;
+      }
       return outcome.shift;
     }
   );

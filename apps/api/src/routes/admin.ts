@@ -19,6 +19,8 @@ import {
   auditLogs,
   customers,
   db,
+  mcpOauthCodes,
+  mcpOauthTokens,
   parkedBaskets,
   paymentIntents,
   posShifts,
@@ -27,11 +29,13 @@ import {
   targetedCoupons,
   userSessions,
   users,
+  uxTelemetryEvents,
 } from "../db/index.js";
 import { escapeLikePattern } from "../lib/helpers.js";
 import { hashPin, requireAuth, requireRole } from "../plugins/auth.js";
 import { createRateLimiter, unlockUserLogin } from "../plugins/security.js";
 import { getOrCreateStoreSettings } from "../services/payments.js";
+import { invalidatePosBootstrapCache } from "./pos.js";
 
 const UuidSchema = z.string().uuid();
 
@@ -228,13 +232,36 @@ export async function adminRoutes(app: FastifyInstance) {
           });
 
         let revokedCount = 0;
+        let revokedMcpTokensCount = 0;
+        let expiredMcpCodesCount = 0;
         if (shouldRevokeSessions) {
+          const now = new Date();
           const revoked = await tx
             .update(userSessions)
-            .set({ revokedAt: new Date() })
+            .set({ revokedAt: now })
             .where(and(eq(userSessions.userId, id), isNull(userSessions.revokedAt)))
             .returning({ jti: userSessions.jti });
           revokedCount = revoked.length;
+
+          const revokedMcpTokens = await tx
+            .update(mcpOauthTokens)
+            .set({ revokedAt: now })
+            .where(and(eq(mcpOauthTokens.userId, id), isNull(mcpOauthTokens.revokedAt)))
+            .returning({ jti: mcpOauthTokens.jti });
+          revokedMcpTokensCount = revokedMcpTokens.length;
+
+          const expiredMcpCodes = await tx
+            .update(mcpOauthCodes)
+            .set({ expiresAt: now })
+            .where(
+              and(
+                eq(mcpOauthCodes.userId, id),
+                isNull(mcpOauthCodes.consumedAt),
+                gt(mcpOauthCodes.expiresAt, now)
+              )
+            )
+            .returning({ codeHash: mcpOauthCodes.codeHash });
+          expiredMcpCodesCount = expiredMcpCodes.length;
         }
 
         await tx.insert(auditLogs).values({
@@ -250,6 +277,8 @@ export async function adminRoutes(app: FastifyInstance) {
             pinReset: data.pin !== undefined,
             roleChanged,
             sessionsRevoked: revokedCount,
+            mcpOauthTokensRevoked: revokedMcpTokensCount,
+            mcpOauthCodesExpired: expiredMcpCodesCount,
           },
         });
 
@@ -293,15 +322,43 @@ export async function adminRoutes(app: FastifyInstance) {
           )
           .returning({ jti: userSessions.jti });
 
+        const revokedMcpTokens = await tx
+          .update(mcpOauthTokens)
+          .set({ revokedAt: now })
+          .where(and(eq(mcpOauthTokens.userId, id), isNull(mcpOauthTokens.revokedAt)))
+          .returning({ jti: mcpOauthTokens.jti });
+
+        const expiredMcpCodes = await tx
+          .update(mcpOauthCodes)
+          .set({ expiresAt: now })
+          .where(
+            and(
+              eq(mcpOauthCodes.userId, id),
+              isNull(mcpOauthCodes.consumedAt),
+              gt(mcpOauthCodes.expiresAt, now)
+            )
+          )
+          .returning({ codeHash: mcpOauthCodes.codeHash });
+
         await tx.insert(auditLogs).values({
           actor: actor.fullName,
           actorUserId: actor.id,
           action: "user_sessions_revoke",
           entityType: "user",
           entityId: id,
-          detailsJson: { username: target.username, sessionsRevoked: revoked.length },
+          detailsJson: {
+            username: target.username,
+            sessionsRevoked: revoked.length,
+            mcpOauthTokensRevoked: revokedMcpTokens.length,
+            mcpOauthCodesExpired: expiredMcpCodes.length,
+          },
         });
-        return { userId: id, sessionsRevoked: revoked.length };
+        return {
+          userId: id,
+          sessionsRevoked: revoked.length,
+          mcpOauthTokensRevoked: revokedMcpTokens.length,
+          mcpOauthCodesExpired: expiredMcpCodes.length,
+        };
       });
       if (!txRes) return reply.status(404).send({ error: "Staff user not found." });
 
@@ -588,6 +645,8 @@ export async function adminRoutes(app: FastifyInstance) {
         return row;
       });
 
+      invalidatePosBootstrapCache();
+
       return { settings: updated };
     }
   );
@@ -678,16 +737,18 @@ export async function adminRoutes(app: FastifyInstance) {
       const schema = z.object({
         sessionRetentionDays: z.coerce.number().int().min(1).max(365).default(30),
         aiMessageRetentionDays: z.coerce.number().int().min(7).max(730).default(90),
+        telemetryRetentionDays: z.coerce.number().int().min(7).max(365).default(90),
       });
       const parsed = schema.safeParse(req.body ?? {});
       if (!parsed.success) {
         return reply.status(400).send({ error: parsed.error.flatten() });
       }
 
-      const { sessionRetentionDays, aiMessageRetentionDays } = parsed.data;
+      const { sessionRetentionDays, aiMessageRetentionDays, telemetryRetentionDays } = parsed.data;
       const now = new Date();
       const sessionCutoff = new Date(now.getTime() - sessionRetentionDays * 86400_000);
       const aiMsgCutoff = new Date(now.getTime() - aiMessageRetentionDays * 86400_000);
+      const telemetryCutoff = new Date(now.getTime() - telemetryRetentionDays * 86400_000);
 
       const result = await db.transaction(async (tx) => {
         const deletedSess = await tx
@@ -699,6 +760,26 @@ export async function adminRoutes(app: FastifyInstance) {
             )
           )
           .returning({ jti: userSessions.jti });
+
+        const deletedMcpOauthTokens = await tx
+          .delete(mcpOauthTokens)
+          .where(
+            and(
+              lt(mcpOauthTokens.createdAt, sessionCutoff),
+              or(lt(mcpOauthTokens.expiresAt, now), isNotNull(mcpOauthTokens.revokedAt))
+            )
+          )
+          .returning({ jti: mcpOauthTokens.jti });
+
+        const deletedMcpOauthCodes = await tx
+          .delete(mcpOauthCodes)
+          .where(
+            and(
+              lt(mcpOauthCodes.createdAt, sessionCutoff),
+              or(lt(mcpOauthCodes.expiresAt, now), isNotNull(mcpOauthCodes.consumedAt))
+            )
+          )
+          .returning({ codeHash: mcpOauthCodes.codeHash });
 
         const deletedMsgs = await tx
           .delete(aiMessages)
@@ -757,6 +838,11 @@ export async function adminRoutes(app: FastifyInstance) {
           )
           .returning({ id: parkedBaskets.id });
 
+        const deletedTelemetry = await tx
+          .delete(uxTelemetryEvents)
+          .where(lt(uxTelemetryEvents.occurredAt, telemetryCutoff))
+          .returning({ id: uxTelemetryEvents.id });
+
         await tx.insert(auditLogs).values({
           actor: req.authUser!.fullName,
           actorUserId: req.authUser!.id,
@@ -766,24 +852,31 @@ export async function adminRoutes(app: FastifyInstance) {
           detailsJson: {
             sessionRetentionDays,
             aiMessageRetentionDays,
+            telemetryRetentionDays,
             deletedSessions: deletedSess.length,
+            deletedMcpOauthTokens: deletedMcpOauthTokens.length,
+            deletedMcpOauthCodes: deletedMcpOauthCodes.length,
             deletedAiMessages: deletedMsgs.length,
             deletedAiConversations: deletedConvs.length,
             deletedAiBriefings: deletedBriefings.length,
             deletedSupervisorOverrides: deletedOverrides.length,
             deletedPaymentIntents: deletedIntents.length,
             deletedParkedBaskets: deletedParked.length,
+            deletedTelemetryEvents: deletedTelemetry.length,
           },
         });
 
         return {
           deletedSessions: deletedSess.length,
+          deletedMcpOauthTokens: deletedMcpOauthTokens.length,
+          deletedMcpOauthCodes: deletedMcpOauthCodes.length,
           deletedAiMessages: deletedMsgs.length,
           deletedAiConversations: deletedConvs.length,
           deletedAiBriefings: deletedBriefings.length,
           deletedSupervisorOverrides: deletedOverrides.length,
           deletedPaymentIntents: deletedIntents.length,
           deletedParkedBaskets: deletedParked.length,
+          deletedTelemetryEvents: deletedTelemetry.length,
         };
       });
 

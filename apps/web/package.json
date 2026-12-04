@@ -12,6 +12,16 @@
     "preview": "vite preview --host 0.0.0.0 --port 5173"
   },
   "dependencies": {
+    "@fontsource/dm-sans": "5.0.0",
+    "@fontsource/inter": "5.0.0",
+    "@fontsource/jetbrains-mono": "5.0.0",
+    "@fontsource/montserrat": "5.0.0",
+    "@fontsource/outfit": "5.0.0",
+    "@fontsource/plus-jakarta-sans": "5.0.0",
+    "@fontsource/poppins": "5.0.0",
+    "@fontsource/roboto": "5.0.0",
+    "@fontsource/space-grotesk": "5.0.0",
+    "@fontsource/syne": "5.0.0",
     "@supermarket/shared": "workspace:*",
     "lucide-react": "^0.511.0",
     "react": "^19.3.1",

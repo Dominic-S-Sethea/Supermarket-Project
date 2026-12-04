@@ -25,6 +25,7 @@ import {
   grnLines,
   grnVariances,
   inventoryBatches,
+  inventoryLocations,
   marginAlerts,
   productBarcodes,
   products,
@@ -33,16 +34,30 @@ import {
   purchaseOrders,
   shelfTagQueue,
   stockMovements,
+  supplierInvoices,
   suppliers,
   taxRates,
 } from "../db/index.js";
 import { getPgErrorCode } from "../app.js";
+import { emitStockUpdated } from "../lib/liveEvents.js";
+import {
+  adjustLocationStockTx,
+  getDefaultReceivingLocationIdTx,
+  getDefaultSellingLocationIdTx,
+} from "../lib/locationStock.js";
 import {
   deactivateClearancePromosIfExhaustedTx,
   depleteFefoBatchesTx,
   getLiveStockForProductsTx,
 } from "../lib/stockLedger.js";
 import { requireRole } from "../plugins/auth.js";
+import {
+  evaluateLowStockAlertsForProductsTx,
+  publishLowStockEvalEvents,
+  type LowStockEvaluationResult,
+} from "../services/lowStock.js";
+import { reconcileBlockedApInvoicesForPoTx } from "./ap.js";
+import { invalidatePosBootstrapCache } from "./pos.js";
 
 const UuidSchema = z.string().uuid();
 
@@ -250,6 +265,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
         if (result.errorStatus) {
           return reply.status(result.errorStatus).send({ error: result.error });
         }
+        invalidatePosBootstrapCache();
         return { status: "clearance", batchId: id, promotionId: result.promotionId };
       }
 
@@ -277,10 +293,27 @@ export async function inventoryRoutes(app: FastifyInstance) {
           await deactivateClearancePromosIfExhaustedTx(tx, [lockedBatch.productId]);
         }
 
+        const targetLocationId =
+          lockedBatch.locationId ?? (await getDefaultSellingLocationIdTx(tx));
+        const [targetLocRow] = await tx
+          .select({ code: inventoryLocations.code })
+          .from(inventoryLocations)
+          .where(eq(inventoryLocations.id, targetLocationId))
+          .limit(1);
+        const targetLocationCode = targetLocRow?.code ?? "SALES_FLOOR";
+
+        await adjustLocationStockTx(tx, {
+          locationId: targetLocationId,
+          productId: lockedBatch.productId,
+          qtyDelta: -lockedBatch.qtyRemaining,
+          clampAtZero: true,
+        });
+
         await tx.insert(stockMovements).values({
           id: generateUuidV7(),
           productId: lockedBatch.productId,
           batchId: lockedBatch.id,
+          locationId: targetLocationId,
           qtyDelta: -lockedBatch.qtyRemaining,
           unitCostCents: lockedBatch.unitCostCents,
           reason: "spoilage",
@@ -303,13 +336,46 @@ export async function inventoryRoutes(app: FastifyInstance) {
           },
         });
 
-        return lockedBatch.qtyRemaining;
+        const triggerRef = `BATCH-WRITEOFF:${lockedBatch.lotCode}`;
+        const lowStockEval = await evaluateLowStockAlertsForProductsTx(
+          tx,
+          [lockedBatch.productId],
+          "cycle_count",
+          triggerRef
+        );
+
+        return {
+          writtenOffUnits: lockedBatch.qtyRemaining,
+          targetLocationId,
+          targetLocationCode,
+          triggerRef,
+          lowStockEval,
+        };
       });
 
       if (writeOffRes === null) {
         return reply.status(400).send({ error: "Batch already has 0 remaining units" });
       }
-      return { status: "expired", writtenOffUnits: writeOffRes };
+      const nowIso = new Date().toISOString();
+      for (const snap of writeOffRes.lowStockEval.stockSnapshots) {
+        emitStockUpdated({
+          productId: snap.productId,
+          sku: snap.sku,
+          productName: snap.productName,
+          unitMode: snap.unitMode,
+          qtyDelta: -writeOffRes.writtenOffUnits,
+          newStockUnits: snap.currentStockUnits,
+          reorderPointUnits: snap.reorderPointUnits,
+          locationId: writeOffRes.targetLocationId,
+          locationCode: writeOffRes.targetLocationCode,
+          triggerSource: "cycle_count",
+          triggerRef: writeOffRes.triggerRef,
+          timestamp: nowIso,
+        });
+      }
+      publishLowStockEvalEvents(writeOffRes.lowStockEval);
+      invalidatePosBootstrapCache();
+      return { status: "expired", writtenOffUnits: writeOffRes.writtenOffUnits };
     }
   );
 
@@ -494,6 +560,8 @@ export async function inventoryRoutes(app: FastifyInstance) {
         return reply.status(updatedRes.errorStatus).send({ error: updatedRes.error });
       }
 
+      invalidatePosBootstrapCache();
+
       return {
         resolved: true,
         newSellPriceCents: newSellPrice,
@@ -505,8 +573,9 @@ export async function inventoryRoutes(app: FastifyInstance) {
   // Persistent Purchase Orders
   app.get(
     "/api/purchasing/orders",
-    { preHandler: [requireRole(["owner", "manager", "accountant"])] },
-    async () => {
+    { preHandler: [requireRole(["owner", "manager", "accountant", "stock_clerk"])] },
+    async (req) => {
+      const isClerk = req.authUser!.role === "stock_clerk";
       const rows = await db
         .select({
           id: purchaseOrders.id,
@@ -524,22 +593,34 @@ export async function inventoryRoutes(app: FastifyInstance) {
         })
         .from(purchaseOrders)
         .innerJoin(suppliers, eq(purchaseOrders.supplierId, suppliers.id))
+        .where(
+          isClerk
+            ? inArray(purchaseOrders.status, ["approved", "sent", "partially_received"])
+            : undefined
+        )
         .orderBy(desc(purchaseOrders.createdAt))
         .limit(30);
 
+      if (isClerk) {
+        return {
+          orders: rows.map(({ estimatedCostCents: _ec, ...pub }) => pub),
+        };
+      }
       return { orders: rows };
     }
   );
 
-  // Purchase Order Detail (lines with remaining cases + linked GRNs & variances)
+  // Purchase Order Detail (lines with remaining cases/units + linked GRNs, variances & AP invoices)
   app.get(
     "/api/purchasing/orders/:id",
-    { preHandler: [requireRole(["owner", "manager", "accountant"])] },
+    { preHandler: [requireRole(["owner", "manager", "accountant", "stock_clerk"])] },
     async (req, reply) => {
       const { id } = req.params as { id: string };
       if (!UuidSchema.safeParse(id).success) {
         return reply.status(400).send({ error: "Invalid purchase order ID format." });
       }
+      const isClerk = req.authUser!.role === "stock_clerk";
+
       const [po] = await db
         .select({
           id: purchaseOrders.id,
@@ -561,17 +642,24 @@ export async function inventoryRoutes(app: FastifyInstance) {
         .limit(1);
 
       if (!po) return reply.status(404).send({ error: "Purchase order not found." });
+      if (isClerk && !["approved", "sent", "partially_received"].includes(po.status)) {
+        return reply.status(403).send({
+          error: "Stock clerks may only inspect open approved purchase orders at the receiving dock.",
+        });
+      }
 
-      const [lines, grns, variances] = await Promise.all([
+      const [lines, grns, variances, apInvoices] = await Promise.all([
         db
           .select({
             id: purchaseOrderLines.id,
             productId: purchaseOrderLines.productId,
             sku: products.sku,
             productName: products.name,
+            unitMode: products.unitMode,
             caseQty: purchaseOrderLines.caseQty,
             orderedCases: purchaseOrderLines.orderedCases,
             receivedCases: purchaseOrderLines.receivedCases,
+            receivedUnits: purchaseOrderLines.receivedUnits,
             unitCostCents: purchaseOrderLines.unitCostCents,
             lineTotalCents: purchaseOrderLines.lineTotalCents,
           })
@@ -583,6 +671,8 @@ export async function inventoryRoutes(app: FastifyInstance) {
           .select({
             id: goodsReceipts.id,
             invoiceNumber: goodsReceipts.invoiceNumber,
+            deliveryNoteNumber: goodsReceipts.deliveryNoteNumber,
+            receiptMode: goodsReceipts.receiptMode,
             receivedBy: goodsReceipts.receivedBy,
             totalInvoiceCents: goodsReceipts.totalInvoiceCents,
             receivedAt: goodsReceipts.receivedAt,
@@ -599,16 +689,54 @@ export async function inventoryRoutes(app: FastifyInstance) {
           })
           .from(grnVariances)
           .where(eq(grnVariances.poId, id)),
+        isClerk
+          ? Promise.resolve([])
+          : db
+              .select({
+                id: supplierInvoices.id,
+                invoiceNumber: supplierInvoices.invoiceNumber,
+                invoiceDate: supplierInvoices.invoiceDate,
+                totalBilledCents: supplierInvoices.totalBilledCents,
+                creditNoteCents: supplierInvoices.creditNoteCents,
+                approvedPayableCents: supplierInvoices.approvedPayableCents,
+                matchStatus: supplierInvoices.matchStatus,
+                paymentStatus: supplierInvoices.paymentStatus,
+                discrepancyCount: supplierInvoices.discrepancyCount,
+                discrepancyExposureCents: supplierInvoices.discrepancyExposureCents,
+                createdAt: supplierInvoices.createdAt,
+              })
+              .from(supplierInvoices)
+              .where(eq(supplierInvoices.poId, id))
+              .orderBy(desc(supplierInvoices.createdAt)),
       ]);
+
+      const enrichedLines = lines.map((l) => {
+        const orderedUnits = l.orderedCases * l.caseQty;
+        const remainingUnits = Math.max(0, orderedUnits - l.receivedUnits);
+        return {
+          ...l,
+          orderedUnits,
+          remainingUnits,
+          remainingCases: Math.max(0, l.orderedCases - l.receivedCases),
+        };
+      });
+
+      if (isClerk) {
+        const { estimatedCostCents: _ec, ...pubOrder } = po;
+        return {
+          order: pubOrder,
+          lines: enrichedLines.map(({ unitCostCents: _uc, lineTotalCents: _lt, ...pubLine }) => pubLine),
+          grns: grns.map(({ totalInvoiceCents: _ti, ...pubGrn }) => pubGrn),
+          variances: variances.map(({ financialImpactCents: _fi, ...pubVar }) => pubVar),
+        };
+      }
 
       return {
         order: po,
-        lines: lines.map((l) => ({
-          ...l,
-          remainingCases: Math.max(0, l.orderedCases - l.receivedCases),
-        })),
+        lines: enrichedLines,
         grns,
         variances,
+        apInvoices,
       };
     }
   );
@@ -785,15 +913,32 @@ export async function inventoryRoutes(app: FastifyInstance) {
     }
   );
 
-  // Goods Received Note (GRN) with Paid + Free Bonus Cases, locked MWAC update, & Tax-Aware Net Margin Guard
+  // Goods Received Note (GRN) with Paid + Free Bonus Cases, Loose Units, Blind Dock Receipts, locked MWAC update, & Tax-Aware Net Margin Guard
   app.post(
     "/api/purchasing/grn",
-    { preHandler: [requireRole(["owner", "manager"])] },
+    { preHandler: [requireRole(["owner", "manager", "stock_clerk"])] },
     async (req, reply) => {
       const parsed = CreateGrnSchema.safeParse(req.body);
       if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() });
       const data = parsed.data;
       const actorName = req.authUser!.fullName;
+      const role = req.authUser!.role;
+
+      if (role === "stock_clerk" && (!data.blindReceipt || !data.poId)) {
+        return reply.status(403).send({
+          error:
+            "Stock clerks may only post blind dock receipts linked to an open purchase order (blindReceipt: true and poId required).",
+        });
+      }
+
+      const isBlindDock = data.blindReceipt === true;
+      const receiptMode = isBlindDock ? "blind_dock" : "invoiced";
+      const effectiveInvoiceNumber =
+        data.invoiceNumber?.trim() ||
+        data.deliveryNoteNumber?.trim() ||
+        `DOCK-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${generateUuidV7()
+          .slice(-6)
+          .toUpperCase()}`;
 
       // Verify supplier and referenced products before opening GRN transaction
       const [sup] = await db
@@ -812,18 +957,65 @@ export async function inventoryRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: "One or more GRN line productId values do not exist." });
       }
 
-      const totalInvoiceCents = data.lines.reduce(
-        (s, l) => s + l.invoiceLineTotalCents,
-        0
-      );
+      const totalInvoiceCents = isBlindDock
+        ? 0
+        : data.lines.reduce((s, l) => s + l.invoiceLineTotalCents, 0);
       const createdAlerts: { productId: string; resultingMarginBp: number }[] = [];
 
       let grnOutcome:
         | { errorStatus: 400 | 404 | 409; error: string }
-        | { errorStatus: null; grnId: string; variancesCreated: number };
+        | {
+            errorStatus: null;
+            grnId: string;
+            destinationLocationId: string;
+            destinationLocationCode: string | null;
+            variancesCreated: number;
+            apInvoicesReconciled: {
+              reconciledCount: number;
+              clearedCount: number;
+              updatedInvoiceIds: string[];
+            };
+            receivedUnitsByProduct: Map<string, number>;
+            lowStockEval: LowStockEvaluationResult;
+          };
 
       try {
         grnOutcome = await db.transaction(async (tx) => {
+          const poUnitCostByProduct = new Map<string, number>();
+
+          let destinationLocationId: string;
+          let destinationLocationCode: string | null = null;
+          if (data.destinationLocationId) {
+            const [destLoc] = await tx
+              .select({
+                id: inventoryLocations.id,
+                code: inventoryLocations.code,
+                active: inventoryLocations.active,
+              })
+              .from(inventoryLocations)
+              .where(eq(inventoryLocations.id, data.destinationLocationId))
+              .limit(1);
+            if (!destLoc) {
+              return { errorStatus: 404 as const, error: "Destination receiving location not found." };
+            }
+            if (!destLoc.active) {
+              return {
+                errorStatus: 409 as const,
+                error: "Destination receiving location is inactive.",
+              };
+            }
+            destinationLocationId = destLoc.id;
+            destinationLocationCode = destLoc.code;
+          } else {
+            destinationLocationId = await getDefaultReceivingLocationIdTx(tx);
+            const [destLoc] = await tx
+              .select({ code: inventoryLocations.code })
+              .from(inventoryLocations)
+              .where(eq(inventoryLocations.id, destinationLocationId))
+              .limit(1);
+            destinationLocationCode = destLoc?.code ?? null;
+          }
+
           // Lock referenced PO row inside transaction so concurrent cancel/receive cannot race (H-09)
           if (data.poId) {
             const [lockedPo] = await tx
@@ -867,10 +1059,14 @@ export async function inventoryRoutes(app: FastifyInstance) {
               .select({
                 productId: purchaseOrderLines.productId,
                 caseQty: purchaseOrderLines.caseQty,
+                unitCostCents: purchaseOrderLines.unitCostCents,
               })
               .from(purchaseOrderLines)
               .where(eq(purchaseOrderLines.poId, data.poId));
             const poCaseQtyByProduct = new Map(refPoLines.map((pl) => [pl.productId, pl.caseQty]));
+            for (const pl of refPoLines) {
+              poUnitCostByProduct.set(pl.productId, pl.unitCostCents);
+            }
             for (const line of data.lines) {
               const expectedCaseQty = poCaseQtyByProduct.get(line.productId);
               if (expectedCaseQty !== undefined && line.caseQty !== expectedCaseQty) {
@@ -887,7 +1083,9 @@ export async function inventoryRoutes(app: FastifyInstance) {
             .values({
               supplierId: data.supplierId,
               poId: data.poId ?? null,
-              invoiceNumber: data.invoiceNumber.trim(),
+              receiptMode,
+              deliveryNoteNumber: data.deliveryNoteNumber?.trim() || null,
+              invoiceNumber: effectiveInvoiceNumber,
               receivedBy: actorName,
               totalInvoiceCents,
               notes: data.notes ?? null,
@@ -949,6 +1147,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
             {
               paidCases: number;
               bonusCases: number;
+              looseUnits: number;
               paidUnits: number;
               totalUnits: number;
               invoiceCents: number;
@@ -961,7 +1160,8 @@ export async function inventoryRoutes(app: FastifyInstance) {
           const touchedProdIds = new Set<string>();
 
           for (const line of orderedLines) {
-            const paidUnits = line.paidCases * line.caseQty;
+            const looseUnits = line.looseUnits ?? 0;
+            const paidUnits = line.paidCases * line.caseQty + looseUnits;
             const freeUnits = line.freeBonusCases * line.caseQty;
             const totalUnits = paidUnits + freeUnits;
             if (totalUnits <= 0) continue;
@@ -969,9 +1169,12 @@ export async function inventoryRoutes(app: FastifyInstance) {
             const prodState = prodStateMap.get(line.productId);
             if (!prodState) continue;
 
+            const lineInvoiceCents = isBlindDock ? 0 : line.invoiceLineTotalCents;
+
             const prevSum = receivedSummaryByProduct.get(line.productId) ?? {
               paidCases: 0,
               bonusCases: 0,
+              looseUnits: 0,
               paidUnits: 0,
               totalUnits: 0,
               invoiceCents: 0,
@@ -979,17 +1182,40 @@ export async function inventoryRoutes(app: FastifyInstance) {
             receivedSummaryByProduct.set(line.productId, {
               paidCases: prevSum.paidCases + line.paidCases,
               bonusCases: prevSum.bonusCases + line.freeBonusCases,
+              looseUnits: prevSum.looseUnits + looseUnits,
               paidUnits: prevSum.paidUnits + paidUnits,
               totalUnits: prevSum.totalUnits + totalUnits,
-              invoiceCents: prevSum.invoiceCents + line.invoiceLineTotalCents,
+              invoiceCents: prevSum.invoiceCents + lineInvoiceCents,
             });
 
-            const effectiveUnitCost = computeEffectiveUnitCostCents(
-              line.invoiceLineTotalCents,
-              paidUnits,
-              freeUnits,
-              prodState.unitMode as UnitMode
-            );
+            let effectiveUnitCost: number;
+            if (isBlindDock) {
+              const refUnitCost =
+                poUnitCostByProduct.get(line.productId) ?? prodState.currentAvgCostCents;
+              if (freeUnits === 0) {
+                effectiveUnitCost = refUnitCost;
+              } else {
+                const refPaidTotal = computeInventoryValueCents(
+                  paidUnits,
+                  refUnitCost,
+                  prodState.unitMode as UnitMode
+                );
+                effectiveUnitCost = computeEffectiveUnitCostCents(
+                  refPaidTotal,
+                  paidUnits,
+                  freeUnits,
+                  prodState.unitMode as UnitMode
+                );
+              }
+            } else {
+              effectiveUnitCost = computeEffectiveUnitCostCents(
+                line.invoiceLineTotalCents,
+                paidUnits,
+                freeUnits,
+                prodState.unitMode as UnitMode
+              );
+            }
+
             const prevAvgCost = prodState.currentAvgCostCents;
             const newAvgCost = computeMovingWeightedAvgCostCents(
               prodState.currentStock,
@@ -1009,8 +1235,9 @@ export async function inventoryRoutes(app: FastifyInstance) {
               caseQty: line.caseQty,
               paidCases: line.paidCases,
               freeBonusCases: line.freeBonusCases,
+              looseUnits,
               baseUnitsReceived: totalUnits,
-              invoiceLineTotalCents: line.invoiceLineTotalCents,
+              invoiceLineTotalCents: lineInvoiceCents,
               effectiveUnitCostCents: effectiveUnitCost,
               bestBeforeDate: line.bestBeforeDate ?? null,
             });
@@ -1021,7 +1248,8 @@ export async function inventoryRoutes(app: FastifyInstance) {
                 .insert(inventoryBatches)
                 .values({
                   productId: prodState.id,
-                  lotCode: line.lotCode ?? `GRN-${data.invoiceNumber}`,
+                  locationId: destinationLocationId,
+                  lotCode: line.lotCode ?? `GRN-${effectiveInvoiceNumber}`,
                   bestBeforeDate: line.bestBeforeDate,
                   unitCostCents: effectiveUnitCost,
                   qtyReceived: totalUnits,
@@ -1037,6 +1265,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
                 id: generateUuidV7(),
                 productId: prodState.id,
                 batchId,
+                locationId: destinationLocationId,
                 qtyDelta: paidUnits,
                 unitCostCents: effectiveUnitCost,
                 reason: "grn",
@@ -1049,6 +1278,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
                 id: generateUuidV7(),
                 productId: prodState.id,
                 batchId,
+                locationId: destinationLocationId,
                 qtyDelta: freeUnits,
                 unitCostCents: effectiveUnitCost,
                 reason: "bonus_grn",
@@ -1109,8 +1339,24 @@ export async function inventoryRoutes(app: FastifyInstance) {
               .set({ avgCostCents: st.currentAvgCostCents, updatedAt: now })
               .where(eq(products.id, pid));
           }
+          for (const pid of Array.from(receivedSummaryByProduct.keys()).sort()) {
+            const sum = receivedSummaryByProduct.get(pid)!;
+            if (sum.totalUnits > 0) {
+              await adjustLocationStockTx(tx, {
+                locationId: destinationLocationId,
+                productId: pid,
+                qtyDelta: sum.totalUnits,
+              });
+            }
+          }
 
           let variancesCreated = 0;
+          let apInvoicesReconciled = {
+            reconciledCount: 0,
+            clearedCount: 0,
+            updatedInvoiceIds: [] as string[],
+          };
+
           if (data.poId) {
             const poLines = await tx
               .select()
@@ -1134,21 +1380,26 @@ export async function inventoryRoutes(app: FastifyInstance) {
             let allReceived = poLines.length > 0;
             for (const pl of poLines) {
               const summary = receivedSummaryByProduct.get(pl.productId);
-              const added = summary?.paidCases ?? 0;
-              const nextReceived = pl.receivedCases + added;
+              const addedUnits = summary?.paidUnits ?? 0;
+              const nextReceivedUnits = pl.receivedUnits + addedUnits;
+              const nextReceivedCases = Math.floor(nextReceivedUnits / pl.caseQty);
               const priorOpenShort = openShortByProduct.get(pl.productId);
               const orderedUnits = pl.orderedCases * pl.caseQty;
-              const receivedUnitsTotal = nextReceived * pl.caseQty;
+              const receivedUnitsTotal = nextReceivedUnits;
 
-              if (added > 0) {
+              if (addedUnits > 0) {
                 await tx
                   .update(purchaseOrderLines)
-                  .set({ receivedCases: nextReceived })
+                  .set({
+                    receivedCases: nextReceivedCases,
+                    receivedUnits: nextReceivedUnits,
+                  })
                   .where(eq(purchaseOrderLines.id, pl.id));
 
                 const prodUnitMode = (prodStateMap.get(pl.productId)?.unitMode ?? "each") as UnitMode;
-                const invUnitCost =
-                  summary && summary.paidUnits > 0
+                const invUnitCost = isBlindDock
+                  ? pl.unitCostCents
+                  : summary && summary.paidUnits > 0
                     ? computeEffectiveUnitCostCents(
                         summary.invoiceCents,
                         summary.paidUnits,
@@ -1157,7 +1408,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
                       )
                     : pl.unitCostCents;
 
-                if (nextReceived < pl.orderedCases) {
+                if (nextReceivedUnits < orderedUnits) {
                   const unitDiff = orderedUnits - receivedUnitsTotal;
                   if (priorOpenShort) {
                     // Reconcile existing open short-delivery variance cumulatively across partial drops
@@ -1201,12 +1452,12 @@ export async function inventoryRoutes(app: FastifyInstance) {
                         receivedQtyUnits: receivedUnitsTotal,
                         financialImpactCents: 0,
                         status: "resolved_credit_note",
-                        resolutionNote: `Fulfilled cumulatively by GRN ${data.invoiceNumber}`,
+                        resolutionNote: `Fulfilled cumulatively by GRN ${effectiveInvoiceNumber}`,
                         resolvedAt: now,
                       })
                       .where(eq(grnVariances.id, priorOpenShort.id));
                   }
-                  if (nextReceived > pl.orderedCases) {
+                  if (nextReceivedUnits > orderedUnits) {
                     const overUnits = receivedUnitsTotal - orderedUnits;
                     await tx.insert(grnVariances).values({
                       grnId: grn.id,
@@ -1229,32 +1480,34 @@ export async function inventoryRoutes(app: FastifyInstance) {
                   }
                 }
 
-                const costDiff = invUnitCost - pl.unitCostCents;
-                if (
-                  pl.unitCostCents > 0 &&
-                  Math.abs(costDiff) > Math.max(2, Math.round(pl.unitCostCents * 0.01))
-                ) {
-                  const impactedUnits = summary?.paidUnits ?? added * pl.caseQty;
-                  await tx.insert(grnVariances).values({
-                    grnId: grn.id,
-                    poId: data.poId,
-                    supplierId: data.supplierId,
-                    productId: pl.productId,
-                    varianceType: costDiff > 0 ? "cost_overcharge" : "cost_savings",
-                    orderedQtyUnits: orderedUnits,
-                    receivedQtyUnits: impactedUnits,
-                    poUnitCostCents: pl.unitCostCents,
-                    invoiceUnitCostCents: invUnitCost,
-                    financialImpactCents: computeInventoryValueCents(
-                      impactedUnits,
-                      Math.abs(costDiff),
-                      prodUnitMode
-                    ),
-                    status: "open",
-                  });
-                  variancesCreated++;
+                if (!isBlindDock) {
+                  const costDiff = invUnitCost - pl.unitCostCents;
+                  if (
+                    pl.unitCostCents > 0 &&
+                    Math.abs(costDiff) > Math.max(2, Math.round(pl.unitCostCents * 0.01))
+                  ) {
+                    const impactedUnits = summary?.paidUnits ?? addedUnits;
+                    await tx.insert(grnVariances).values({
+                      grnId: grn.id,
+                      poId: data.poId,
+                      supplierId: data.supplierId,
+                      productId: pl.productId,
+                      varianceType: costDiff > 0 ? "cost_overcharge" : "cost_savings",
+                      orderedQtyUnits: orderedUnits,
+                      receivedQtyUnits: impactedUnits,
+                      poUnitCostCents: pl.unitCostCents,
+                      invoiceUnitCostCents: invUnitCost,
+                      financialImpactCents: computeInventoryValueCents(
+                        impactedUnits,
+                        Math.abs(costDiff),
+                        prodUnitMode
+                      ),
+                      status: "open",
+                    });
+                    variancesCreated++;
+                  }
                 }
-              } else if (!data.partialDelivery && pl.receivedCases < pl.orderedCases && !priorOpenShort) {
+              } else if (!data.partialDelivery && pl.receivedUnits < orderedUnits && !priorOpenShort) {
                 const unitDiff = orderedUnits - receivedUnitsTotal;
                 const [unrecProdMeta] = prodStateMap.has(pl.productId)
                   ? [{ unitMode: prodStateMap.get(pl.productId)!.unitMode }]
@@ -1283,7 +1536,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
                 });
                 variancesCreated++;
               }
-              if (nextReceived < pl.orderedCases) {
+              if (nextReceivedUnits < orderedUnits) {
                 allReceived = false;
               }
             }
@@ -1292,27 +1545,60 @@ export async function inventoryRoutes(app: FastifyInstance) {
               .update(purchaseOrders)
               .set({ status: allReceived ? "received" : "partially_received" })
               .where(eq(purchaseOrders.id, data.poId));
+
+            apInvoicesReconciled = await reconcileBlockedApInvoicesForPoTx(
+              tx,
+              data.poId,
+              actorName,
+              req.authUser!.id
+            );
+          }
+
+          const lowStockEval = await evaluateLowStockAlertsForProductsTx(
+            tx,
+            Array.from(touchedProdIds).sort(),
+            "manual_scan",
+            effectiveInvoiceNumber
+          );
+          const receivedUnitsByProduct = new Map<string, number>();
+          for (const [pid, sum] of receivedSummaryByProduct.entries()) {
+            receivedUnitsByProduct.set(pid, sum.totalUnits);
           }
 
           await tx.insert(auditLogs).values({
             actor: actorName,
+            actorUserId: req.authUser!.id,
             action: "grn_post",
             entityType: "goods_receipt",
             entityId: grn.id,
             detailsJson: {
-              invoiceNumber: data.invoiceNumber,
+              invoiceNumber: effectiveInvoiceNumber,
+              receiptMode,
+              destinationLocationId,
+              deliveryNoteNumber: data.deliveryNoteNumber?.trim() || null,
               totalInvoiceCents,
               marginAlertsTriggered: createdAlerts.length,
               variancesCreated,
+              apInvoicesReconciled,
+              lowStockAlertsResolved: lowStockEval.resolvedCount,
             },
           });
 
-          return { errorStatus: null, grnId: grn.id, variancesCreated };
+          return {
+            errorStatus: null,
+            grnId: grn.id,
+            destinationLocationId,
+            destinationLocationCode,
+            variancesCreated,
+            apInvoicesReconciled,
+            receivedUnitsByProduct,
+            lowStockEval,
+          };
         });
       } catch (err) {
         if (getPgErrorCode(err) === "23505") {
           return reply.status(409).send({
-            error: `Invoice "${data.invoiceNumber}" has already been received for this supplier.`,
+            error: `Invoice "${effectiveInvoiceNumber}" has already been received for this supplier.`,
           });
         }
         throw err;
@@ -1322,12 +1608,50 @@ export async function inventoryRoutes(app: FastifyInstance) {
         return reply.status(grnOutcome.errorStatus).send({ error: grnOutcome.error });
       }
 
+      invalidatePosBootstrapCache();
+
+      const grnNowIso = new Date().toISOString();
+      for (const snap of grnOutcome.lowStockEval.stockSnapshots) {
+        emitStockUpdated({
+          productId: snap.productId,
+          sku: snap.sku,
+          productName: snap.productName,
+          unitMode: snap.unitMode,
+          qtyDelta: grnOutcome.receivedUnitsByProduct.get(snap.productId) ?? 0,
+          newStockUnits: snap.currentStockUnits,
+          reorderPointUnits: snap.reorderPointUnits,
+          locationId: grnOutcome.destinationLocationId,
+          locationCode: grnOutcome.destinationLocationCode,
+          triggerSource: "manual_scan",
+          triggerRef: effectiveInvoiceNumber,
+          timestamp: grnNowIso,
+        });
+      }
+      publishLowStockEvalEvents(grnOutcome.lowStockEval);
+
+      if (role === "stock_clerk") {
+        return reply.status(201).send({
+          grnId: grnOutcome.grnId,
+          destinationLocationId: grnOutcome.destinationLocationId,
+          receiptMode,
+          invoiceNumber: effectiveInvoiceNumber,
+          variancesCreated: grnOutcome.variancesCreated,
+          apInvoicesReconciled: grnOutcome.apInvoicesReconciled,
+          lowStockAlertsResolved: grnOutcome.lowStockEval.resolvedCount,
+        });
+      }
+
       return reply.status(201).send({
         grnId: grnOutcome.grnId,
+        destinationLocationId: grnOutcome.destinationLocationId,
+        receiptMode,
+        invoiceNumber: effectiveInvoiceNumber,
         totalInvoiceCents,
         marginAlertsTriggered: createdAlerts.length,
         createdAlerts,
         variancesCreated: grnOutcome.variancesCreated,
+        apInvoicesReconciled: grnOutcome.apInvoicesReconciled,
+        lowStockAlertsResolved: grnOutcome.lowStockEval.resolvedCount,
       });
     }
   );
@@ -1340,6 +1664,8 @@ export async function inventoryRoutes(app: FastifyInstance) {
         .select({
           id: goodsReceipts.id,
           invoiceNumber: goodsReceipts.invoiceNumber,
+          deliveryNoteNumber: goodsReceipts.deliveryNoteNumber,
+          receiptMode: goodsReceipts.receiptMode,
           supplierName: suppliers.name,
           receivedBy: goodsReceipts.receivedBy,
           totalInvoiceCents: goodsReceipts.totalInvoiceCents,
@@ -1371,6 +1697,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
         const [lockedProd] = await tx
           .select({
             id: products.id,
+            sku: products.sku,
             unitMode: products.unitMode,
             avgCostCents: products.avgCostCents,
           })
@@ -1382,11 +1709,13 @@ export async function inventoryRoutes(app: FastifyInstance) {
         const liveMap = await getLiveStockForProductsTx(tx, [lockedProd.id]);
         const expectedUnits = liveMap.get(lockedProd.id) ?? 0;
         const varianceUnits = parsed.data.countedBaseUnits - expectedUnits;
+        const salesFloorId = await getDefaultSellingLocationIdTx(tx);
 
         if (varianceUnits > 0) {
           await tx.insert(stockMovements).values({
             id: generateUuidV7(),
             productId: lockedProd.id,
+            locationId: salesFloorId,
             qtyDelta: varianceUnits,
             unitCostCents: lockedProd.avgCostCents,
             reason: "count_adj",
@@ -1398,6 +1727,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
             id: generateUuidV7(),
             productId: lockedProd.id,
             batchId: a.batchId,
+            locationId: salesFloorId,
             qtyDelta: -a.qty,
             unitCostCents: lockedProd.avgCostCents,
             reason: "count_adj",
@@ -1408,6 +1738,7 @@ export async function inventoryRoutes(app: FastifyInstance) {
               id: generateUuidV7(),
               productId: lockedProd.id,
               batchId: null,
+              locationId: salesFloorId,
               qtyDelta: -fefoRes.unbatchedRemainder,
               unitCostCents: lockedProd.avgCostCents,
               reason: "count_adj",
@@ -1417,6 +1748,15 @@ export async function inventoryRoutes(app: FastifyInstance) {
           if (adjMovements.length > 0) {
             await tx.insert(stockMovements).values(adjMovements);
           }
+        }
+
+        if (varianceUnits !== 0) {
+          await adjustLocationStockTx(tx, {
+            locationId: salesFloorId,
+            productId: lockedProd.id,
+            qtyDelta: varianceUnits,
+            clampAtZero: true,
+          });
         }
 
         await tx.insert(auditLogs).values({
@@ -1431,26 +1771,61 @@ export async function inventoryRoutes(app: FastifyInstance) {
           },
         });
 
+        const triggerRef = `CYCLE-COUNT:${lockedProd.sku}`;
+        const lowStockEval = await evaluateLowStockAlertsForProductsTx(
+          tx,
+          [lockedProd.id],
+          "cycle_count",
+          triggerRef
+        );
+
         return {
-          productId: lockedProd.id,
-          expectedUnits,
-          countedUnits: parsed.data.countedBaseUnits,
-          varianceUnits,
-          varianceCostCents: computeInventoryValueCents(
+          payload: {
+            productId: lockedProd.id,
+            expectedUnits,
+            countedUnits: parsed.data.countedBaseUnits,
             varianceUnits,
-            lockedProd.avgCostCents,
-            lockedProd.unitMode as UnitMode
-          ),
+            varianceCostCents: computeInventoryValueCents(
+              varianceUnits,
+              lockedProd.avgCostCents,
+              lockedProd.unitMode as UnitMode
+            ),
+          },
+          salesFloorId,
+          triggerRef,
+          lowStockEval,
         };
       });
 
       if (!result) return reply.status(404).send({ error: "Product not found" });
+
+      const nowIso = new Date().toISOString();
+      if (result.payload.varianceUnits !== 0) {
+        for (const snap of result.lowStockEval.stockSnapshots) {
+          emitStockUpdated({
+            productId: snap.productId,
+            sku: snap.sku,
+            productName: snap.productName,
+            unitMode: snap.unitMode,
+            qtyDelta: result.payload.varianceUnits,
+            newStockUnits: snap.currentStockUnits,
+            reorderPointUnits: snap.reorderPointUnits,
+            locationId: result.salesFloorId,
+            locationCode: "SALES_FLOOR",
+            triggerSource: "cycle_count",
+            triggerRef: result.triggerRef,
+            timestamp: nowIso,
+          });
+        }
+      }
+      publishLowStockEvalEvents(result.lowStockEval);
+
       const canSeeFinancials = ["owner", "manager", "accountant"].includes(req.authUser!.role);
       if (!canSeeFinancials) {
-        const { varianceCostCents: _vc, ...pub } = result;
+        const { varianceCostCents: _vc, ...pub } = result.payload;
         return pub;
       }
-      return result;
+      return result.payload;
     }
   );
 

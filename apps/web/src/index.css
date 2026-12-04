@@ -1,17 +1,8 @@
 /* ==========================================================================
-   SupermarketOS Design System — Editorial Light-Mode Vector System
-   Themes: Editorial Light (default), Blue-Navy, and Carbon Dark
-   Pure white canvas · Brand violet #7C3AED · Semantic category tiles
-   Self-hosted Plus Jakarta Sans + JetBrains Mono · Tabular numerals
+   SupermarketOS Design System — Warm Editorial Retail Operations System
+   Themes: Warm Editorial (default) + 24 Obsidian/Glass/2026 presets
+   Self-hosted DM Sans + JetBrains Mono · Tabular numerals
    ========================================================================== */
-
-@font-face {
-  font-family: "Plus Jakarta Sans";
-  src: url("/fonts/plus-jakarta-sans.woff2") format("woff2");
-  font-weight: 200 800;
-  font-style: normal;
-  font-display: swap;
-}
 
 @font-face {
   font-family: "JetBrains Mono";
@@ -180,9 +171,9 @@
   --status-offline: #d97706;
   --scroll-shadow: rgba(15, 23, 42, 0.16);
 
-  /* Typography — self-hosted editorial geometric sans + technical mono */
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  /* Typography — self-hosted warm editorial sans + technical mono */
+  --font-display: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Elevation, Radii, 3D Architectural Slabs & Deliberate Motion */
@@ -445,6 +436,7 @@
 .theme-switching *::before,
 .theme-switching *::after {
   transition: none !important;
+  animation: none !important;
 }
 
 ::selection {
@@ -494,12 +486,11 @@ body,
 /* Shell Layout */
 .app-shell {
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: var(--pm-sidebar-width, 248px) minmax(0, 1fr);
   min-height: 100vh;
 }
 
 .sidebar {
-  background: var(--bg-sidebar);
   color: var(--ink-sidebar-strong);
   border-right: 1px solid var(--sidebar-divider);
   display: flex;
@@ -509,6 +500,48 @@ body,
   top: 0;
   height: 100vh;
   overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.sidebar:not(.pm-sidebar) {
+  background: var(--bg-sidebar);
+}
+
+@media (min-width: 821px) {
+  .sidebar.pm-sidebar.is-collapsed {
+    padding: 16px 10px;
+    align-items: center;
+  }
+  .sidebar.pm-sidebar.is-collapsed .brand-lockup {
+    justify-content: center;
+    padding: 4px 0 14px;
+    gap: 0;
+  }
+  .sidebar.pm-sidebar.is-collapsed .brand-lockup > div:not(.brand-mark),
+  .sidebar.pm-sidebar.is-collapsed .nav-section-label,
+  .sidebar.pm-sidebar.is-collapsed .nav-btn > span:not(.nav-icon-tile),
+  .sidebar.pm-sidebar.is-collapsed #open-ai-copilot-btn > span:not(.nav-icon-tile),
+  .sidebar.pm-sidebar.is-collapsed .theme-switcher,
+  .sidebar.pm-sidebar.is-collapsed .sidebar-user-meta,
+  .sidebar.pm-sidebar.is-collapsed .sidebar-meta-copy {
+    display: none;
+  }
+  .sidebar.pm-sidebar.is-collapsed .nav-list {
+    width: 100%;
+    align-items: center;
+  }
+  .sidebar.pm-sidebar.is-collapsed .nav-btn {
+    justify-content: center;
+    padding: 6px;
+  }
+  .sidebar.pm-sidebar.is-collapsed #open-ai-copilot-btn {
+    justify-content: center !important;
+    padding: 8px;
+  }
+  .sidebar.pm-sidebar.is-collapsed .sidebar-footer {
+    width: 100%;
+    align-items: center;
+  }
 }
 
 .brand-lockup {
@@ -671,8 +704,8 @@ body,
 /* Main Content Area */
 .main-content {
   min-width: 0;
-  padding: 26px 34px 48px;
-  max-width: 1520px;
+  padding: var(--pm-page-pad, 26px 34px 48px);
+  max-width: var(--pm-shell-max-width, 1680px);
   width: 100%;
   margin: 0 auto;
 }
@@ -1017,6 +1050,7 @@ body,
 
 .kpi-value {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 24px;
   font-weight: 700;
   letter-spacing: -0.03em;
@@ -1308,6 +1342,10 @@ body,
   align-items: start;
 }
 
+.pos-layout > * {
+  min-width: 0;
+}
+
 .pos-scan-bar {
   display: flex;
   gap: 10px;
@@ -1372,6 +1410,7 @@ body,
   margin-top: auto;
   padding-top: 4px;
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 12px;
 }
 
@@ -1389,6 +1428,11 @@ body,
     transform 0.56s var(--ease-out),
     box-shadow 0.56s var(--ease-out),
     border-color 0.44s var(--ease-out);
+}
+
+.pos-loyalty-card {
+  padding: 10px 11px;
+  gap: 8px;
 }
 
 .cart-lines {
@@ -1414,6 +1458,7 @@ body,
   gap: 10px;
   padding-bottom: 8px;
   border-bottom: 1px dashed var(--border-hairline);
+  font-variant-numeric: tabular-nums;
 }
 
 .qty-stepper {
@@ -1458,6 +1503,7 @@ body,
   display: flex;
   justify-content: space-between;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-secondary);
 }
 
@@ -2020,8 +2066,9 @@ button.ops-pipeline-node:hover .icon-tile-lg {
 
 /* Responsive Breakpoints */
 @media (max-width: 1180px) and (min-width: 821px) {
-  .app-shell {
-    grid-template-columns: 196px minmax(0, 1fr);
+  .app-shell,
+  .pm-app-shell.app-shell {
+    grid-template-columns: min(var(--pm-sidebar-width, 196px), 196px) minmax(0, 1fr);
   }
   .sidebar {
     padding: 14px 10px;
@@ -2067,7 +2114,7 @@ button.ops-pipeline-node:hover .icon-tile-lg {
     height: 24px;
   }
   .pos-layout {
-    grid-template-columns: minmax(0, 1.05fr) 340px;
+    grid-template-columns: minmax(0, 1fr) 336px;
     gap: 12px;
     align-items: start;
   }
@@ -2094,7 +2141,119 @@ button.ops-pipeline-node:hover .icon-tile-lg {
   }
 }
 
-@media (min-width: 1024px) {
+@media (max-width: 1366px) and (max-height: 820px) and (min-width: 821px) {
+  .pm-topbar {
+    height: 48px;
+  }
+  .main-content {
+    padding: 6px 14px 12px;
+  }
+  :root[data-pos-active="true"] .pm-resolution-banner {
+    display: none;
+  }
+  :root[data-pos-active="true"] .page-header {
+    margin-bottom: 6px;
+    padding-bottom: 0;
+    gap: 6px;
+    align-items: center;
+  }
+  :root[data-pos-active="true"] .page-header h1,
+  :root[data-pos-active="true"] .editorial-heading-block .editorial-heading,
+  :root[data-pos-active="true"] .editorial-heading-block.compact .editorial-heading {
+    font-size: 17px;
+  }
+  :root[data-pos-active="true"] .page-header .heading-rule,
+  :root[data-pos-active="true"] .page-header .page-subtitle {
+    display: none;
+  }
+  :root[data-pos-active="true"] .header-actions {
+    gap: 5px;
+  }
+  :root[data-pos-active="true"] .header-actions .btn {
+    padding: 4px 8px;
+    font-size: 11.5px;
+    min-height: 30px;
+  }
+  :root[data-pos-active="true"] .pos-receipt-panel {
+    top: 6px;
+    padding: 8px 11px;
+    gap: 6px;
+    max-height: calc(100vh - 60px);
+    overflow-y: auto;
+  }
+  :root[data-pos-active="true"] .cart-lines {
+    max-height: 126px;
+  }
+  :root[data-pos-active="true"] .pos-loyalty-card {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  :root[data-pos-active="true"] .totals-box {
+    padding: 6px 9px;
+    gap: 2px;
+  }
+  :root[data-pos-active="true"] .total-row.grand {
+    font-size: 15px;
+    padding-top: 4px;
+    margin-top: 2px;
+  }
+  :root[data-pos-active="true"] .tender-grid {
+    gap: 6px;
+  }
+  :root[data-pos-active="true"] .tender-grid .btn {
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+}
+
+/* POS Clarity mode: opaque topbar + unconditional 44x44px hit targets regardless of pointer precision */
+:root[data-pos-active="true"] .pm-topbar {
+  background: var(--bg-surface) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-pos-active="true"] .modal {
+  animation: none;
+}
+
+:root[data-pos-active="true"] .qty-btn,
+[data-pos-clarity="true"] .qty-btn,
+:root[data-pos-active="true"] .modal button[aria-label*="Close" i],
+[data-pos-clarity="true"] .modal button[aria-label*="Close" i],
+:root[data-pos-active="true"] .modal-card button[aria-label*="Close" i],
+[data-pos-clarity="true"] .modal-card button[aria-label*="Close" i] {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1024px) {
+  :root[data-pos-active="true"] .header-actions .btn,
+  [data-pos-clarity="true"] .header-actions .btn,
+  :root[data-pos-active="true"] .tender-grid .btn,
+  [data-pos-clarity="true"] .tender-grid .btn,
+  :root[data-pos-active="true"] .pos-receipt-panel .btn,
+  [data-pos-clarity="true"] .pos-receipt-panel .btn,
+  :root[data-pos-active="true"] .btn-sm,
+  [data-pos-clarity="true"] .btn-sm,
+  .qty-btn,
+  [role="dialog"] button[aria-label*="Close" i],
+  .modal button[aria-label*="Close" i],
+  .modal-card button[aria-label*="Close" i],
+  [role="dialog"] [role="tab"],
+  [role="dialog"] [role="group"] .btn,
+  .modal [role="tab"] {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (min-width: 1480px) {
   .app-shell.copilot-docked {
     padding-right: min(420px, 34vw);
   }
@@ -2114,7 +2273,12 @@ button.ops-pipeline-node:hover .icon-tile-lg {
 }
 
 @media (max-width: 820px) {
-  .app-shell {
+  .pm-topbar {
+    display: none !important;
+  }
+  .app-shell,
+  .pm-app-shell.app-shell {
+    display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto 1fr;
   }
@@ -2135,6 +2299,7 @@ button.ops-pipeline-node:hover .icon-tile-lg {
   }
   .mobile-topbar .btn,
   .mobile-topbar .mobile-icon-btn {
+    min-width: 44px;
     min-height: 44px;
   }
   .mobile-icon-btn {
@@ -2154,6 +2319,12 @@ button.ops-pipeline-node:hover .icon-tile-lg {
     font-family: var(--font-display);
     font-weight: 800;
     font-size: 14px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mobile-topbar-title > span:last-child {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2184,7 +2355,10 @@ button.ops-pipeline-node:hover .icon-tile-lg {
     -webkit-backdrop-filter: blur(8px);
     z-index: 54;
   }
-  .sidebar {
+  .sidebar,
+  .sidebar.pm-sidebar {
+    display: flex;
+    flex-direction: column;
     position: fixed;
     top: 0;
     left: 0;
@@ -2192,15 +2366,22 @@ button.ops-pipeline-node:hover .icon-tile-lg {
     width: min(280px, 84vw);
     height: 100dvh;
     z-index: 55;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--sidebar-divider);
+    border-bottom: 0;
     transform: translateX(-105%);
     visibility: hidden;
     transition: transform 0.42s var(--ease-out), visibility 0s linear 0.42s;
   }
-  .sidebar.mobile-open {
+  .sidebar.mobile-open,
+  .sidebar.pm-sidebar.mobile-open {
     transform: translateX(0);
     visibility: visible;
     box-shadow: 16px 0 40px -12px rgba(15, 23, 42, 0.28);
     transition: transform 0.42s var(--ease-out), visibility 0s linear 0s;
+  }
+  .sidebar.pm-sidebar .pm-sidebar-resizer {
+    display: none;
   }
   .main-content {
     min-width: 0;
@@ -2311,14 +2492,18 @@ button.ops-pipeline-node:hover .icon-tile-lg {
 /* Login Screen, Embedded AI Copilot & POS Upsells */
 .login-shell {
   min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 24px;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 20px 16px;
   background: var(--bg-canvas);
 }
 
 .login-card {
   position: relative;
+  margin: auto 0;
   width: min(460px, 100%);
   background-color: var(--bg-surface);
   border: 1px solid var(--border-3d-edge);
@@ -2330,6 +2515,11 @@ button.ops-pipeline-node:hover .icon-tile-lg {
     transform 0.56s var(--ease-out),
     box-shadow 0.56s var(--ease-out),
     border-color 0.44s var(--ease-out);
+}
+
+.login-card .input,
+.login-card form button[type="submit"] {
+  min-height: 46px;
 }
 
 .login-card .brand-lockup {
@@ -2476,16 +2666,42 @@ button.ops-pipeline-node:hover .icon-tile-lg {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html {
+  html,
+  html:root[data-pm-theme] {
     scroll-behavior: auto;
   }
-  *,
-  *::before,
-  *::after {
+  .view-stage,
+  .vector-stagger > *,
+  .login-card,
+  .drawer,
+  .modal,
+  .ai-docked-panel,
+  .lane-tools-popover,
+  .pm-slow-dropdown-drawer,
+  .pm-skeleton-list i,
+  .pm-signal-skeleton,
+  .pm-orb,
+  .pm-auth-orb,
+  .pm-bg-orb,
+  .pm-view,
+  .pm-page,
+  .pm-view-heading,
+  .pm-page-heading,
+  .pm-stagger-item,
+  .pm-command-palette,
+  .pm-theme-menu,
+  .pm-task-dialog,
+  dialog.pm-native-dialog[open],
+  .canvas-item-enter .canvas-item-inner,
+  .canvas-item-exit .canvas-item-inner,
+  .canvas-item-selected,
+  .canvas-skeleton {
     animation: none !important;
+    animation-delay: 0ms !important;
   }
   .pipeline-packet {
     display: none;
+    animation: none !important;
   }
   .sidebar,
   .btn,
@@ -2508,8 +2724,13 @@ button.ops-pipeline-node:hover .icon-tile-lg {
   .login-card,
   .foundation-bar,
   .ai-starter-btn,
-  .data-table tbody tr {
-    transition-duration: 0.01s;
+  .data-table tbody tr,
+  .pm-slow-dropdown-drawer,
+  .pm-slow-dropdown-chevron,
+  .pm-nav-drawer,
+  .pm-nav-master-chevron,
+  .pm-topdown-drawer {
+    transition-duration: 0.01ms !important;
   }
   .btn:hover:not(:disabled),
   .btn:active:not(:disabled),
@@ -2526,6 +2747,194 @@ button.ops-pipeline-node:hover .icon-tile-lg {
   .ai-starter-btn:hover:not(:disabled),
   .is-3d-active {
     transform: none !important;
+  }
+}
+
+html[data-pm-motion="reduced"],
+html:root[data-pm-theme][data-pm-motion="reduced"] {
+  scroll-behavior: auto;
+}
+html[data-pm-motion="reduced"] :is(
+  .view-stage,
+  .vector-stagger > *,
+  .login-card,
+  .drawer,
+  .modal,
+  .ai-docked-panel,
+  .lane-tools-popover,
+  .pm-slow-dropdown-drawer,
+  .pm-skeleton-list i,
+  .pm-signal-skeleton,
+  .pm-orb,
+  .pm-auth-orb,
+  .pm-bg-orb,
+  .pm-view,
+  .pm-page,
+  .pm-view-heading,
+  .pm-page-heading,
+  .pm-stagger-item,
+  .pm-command-palette,
+  .pm-theme-menu,
+  .pm-task-dialog,
+  dialog.pm-native-dialog[open],
+  .canvas-item-enter .canvas-item-inner,
+  .canvas-item-exit .canvas-item-inner,
+  .canvas-item-selected,
+  .canvas-skeleton
+),
+html:root[data-pm-theme][data-pm-motion="reduced"] :is(
+  .view-stage,
+  .vector-stagger > *,
+  .login-card,
+  .drawer,
+  .modal,
+  .ai-docked-panel,
+  .lane-tools-popover,
+  .pm-slow-dropdown-drawer,
+  .pm-skeleton-list i,
+  .pm-signal-skeleton,
+  .pm-orb,
+  .pm-auth-orb,
+  .pm-bg-orb,
+  .pm-view,
+  .pm-page,
+  .pm-view-heading,
+  .pm-page-heading,
+  .pm-stagger-item,
+  .pm-command-palette,
+  .pm-theme-menu,
+  .pm-task-dialog,
+  dialog.pm-native-dialog[open],
+  .canvas-item-enter .canvas-item-inner,
+  .canvas-item-exit .canvas-item-inner,
+  .canvas-item-selected,
+  .canvas-skeleton
+) {
+  animation: none !important;
+  animation-delay: 0ms !important;
+}
+html[data-pm-motion="reduced"] .pipeline-packet,
+html:root[data-pm-theme][data-pm-motion="reduced"] .pipeline-packet {
+  display: none;
+  animation: none !important;
+}
+html[data-pm-motion="reduced"] :is(
+  .sidebar,
+  .btn,
+  .nav-btn,
+  .nav-icon-tile,
+  .quick-sku-btn,
+  .subtab-btn,
+  .theme-chip,
+  .input,
+  .select,
+  .textarea,
+  .abc-cell,
+  .qty-btn,
+  .ops-pipeline-node,
+  .panel,
+  .kpi-tile,
+  .briefing-bullet,
+  .did-card,
+  .pos-receipt-panel,
+  .login-card,
+  .foundation-bar,
+  .ai-starter-btn,
+  .data-table tbody tr,
+  .pm-slow-dropdown-drawer,
+  .pm-slow-dropdown-chevron,
+  .pm-nav-drawer,
+  .pm-nav-master-chevron,
+  .pm-topdown-drawer,
+  .pm-glass-panel,
+  .pm-primary-button,
+  .pm-button-primary
+),
+html:root[data-pm-theme][data-pm-motion="reduced"] :is(
+  .sidebar,
+  .btn,
+  .nav-btn,
+  .nav-icon-tile,
+  .quick-sku-btn,
+  .subtab-btn,
+  .theme-chip,
+  .input,
+  .select,
+  .textarea,
+  .abc-cell,
+  .qty-btn,
+  .ops-pipeline-node,
+  .panel,
+  .kpi-tile,
+  .briefing-bullet,
+  .did-card,
+  .pos-receipt-panel,
+  .login-card,
+  .foundation-bar,
+  .ai-starter-btn,
+  .data-table tbody tr,
+  .pm-slow-dropdown-drawer,
+  .pm-slow-dropdown-chevron,
+  .pm-nav-drawer,
+  .pm-nav-master-chevron,
+  .pm-topdown-drawer,
+  .pm-glass-panel,
+  .pm-primary-button,
+  .pm-button-primary
+) {
+  transition-duration: 0.01ms !important;
+}
+html[data-pm-motion="reduced"] :is(
+  .btn:hover:not(:disabled),
+  .btn:active:not(:disabled),
+  .btn-primary:hover:not(:disabled),
+  .btn-primary:active:not(:disabled),
+  .nav-btn:hover,
+  .abc-cell:hover,
+  button.ops-pipeline-node:hover .icon-tile-lg,
+  .kpi-tile:hover,
+  .briefing-bullet:hover,
+  .quick-sku-btn:hover:not(:disabled),
+  .did-card:hover,
+  .foundation-bar:hover,
+  .ai-starter-btn:hover:not(:disabled),
+  .is-3d-active
+),
+html:root[data-pm-theme][data-pm-motion="reduced"] :is(
+  .btn:hover:not(:disabled),
+  .btn:active:not(:disabled),
+  .btn-primary:hover:not(:disabled),
+  .btn-primary:active:not(:disabled),
+  .nav-btn:hover,
+  .abc-cell:hover,
+  button.ops-pipeline-node:hover .icon-tile-lg,
+  .kpi-tile:hover,
+  .briefing-bullet:hover,
+  .quick-sku-btn:hover:not(:disabled),
+  .did-card:hover,
+  .foundation-bar:hover,
+  .ai-starter-btn:hover:not(:disabled),
+  .is-3d-active
+) {
+  transform: none !important;
+}
+
+html[data-pm-motion="reduced"] :is(.overlay, .sidebar-backdrop),
+html:root[data-pm-theme][data-pm-motion="reduced"] :is(.overlay, .sidebar-backdrop),
+html:root[data-pm-theme]:is([data-pm-theme="brutalism"], [data-pm-theme="neumorphism"]) :is(.overlay, .sidebar-backdrop) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-reduced-motion: reduce) {
+  .overlay,
+  .sidebar-backdrop {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .drawer,
+  .modal {
+    background: var(--bg-surface, #ffffff);
   }
 }
 

@@ -2,11 +2,26 @@ import { z } from "zod";
 import {
   EU_ALLERGENS,
   type EuAllergenCode,
+  type FeedbackCategory,
+  type FeedbackPriority,
+  type FeedbackStatus,
   type NetContentUnit,
+  type PosConnectorProvider,
+  type PosConnectorStatus,
+  type PosSyncEventType,
   type StockMovementReason,
+  UI_LAYOUT_KEY_RE,
+  UI_LAYOUT_MAX_BYTES,
+  UI_LAYOUT_MAX_ELEMENTS,
   type UnitMode,
   type UserRole,
+  type UxTelemetryEventType,
+  type UxViewportClass,
+  VALID_FEEDBACK_CATEGORIES,
+  VALID_FEEDBACK_PRIORITIES,
+  VALID_FEEDBACK_STATUSES,
 } from "./dtos.js";
+import { UX_TELEMETRY_EVENT_TYPES, UX_VIEWPORT_CLASSES } from "./uxTelemetry.js";
 
 export const UserRoleSchema: z.ZodType<UserRole> = z.enum([
   "owner",
@@ -36,6 +51,9 @@ export const StockMovementReasonSchema: z.ZodType<StockMovementReason> = z.enum(
   "production_in",
   "production_out",
   "trim_waste",
+  "transfer_out",
+  "transfer_in",
+  "transfer_shrink",
 ]);
 
 export const CreateProductSchema = z.object({
@@ -141,32 +159,51 @@ export const PosSaleUploadSchema = z.object({
     .max(20),
 });
 
-export const CreateGrnSchema = z.object({
-  supplierId: z.string().uuid(),
-  poId: z.string().uuid().optional(),
-  invoiceNumber: z.string().min(1).max(80),
-  receivedBy: z.string().min(1).max(120).default("Store Manager"),
-  notes: z.string().max(500).optional(),
-  partialDelivery: z.boolean().optional().default(false),
-  lines: z
-    .array(
-      z
-        .object({
-          productId: z.string().uuid(),
-          caseQty: z.number().int().min(1).max(1_000_000),
-          paidCases: z.number().int().min(0).max(100_000),
-          freeBonusCases: z.number().int().min(0).max(100_000).default(0),
-          invoiceLineTotalCents: z.number().int().min(0).max(1_000_000_000),
-          lotCode: z.string().max(64).optional(),
-          bestBeforeDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-        })
-        .refine((l) => l.paidCases + l.freeBonusCases >= 1, {
-          message: "Each GRN line must receive at least 1 paid or bonus case",
-        })
-    )
-    .min(1)
-    .max(500),
-});
+export const CreateGrnSchema = z
+  .object({
+    supplierId: z.string().uuid(),
+    poId: z.string().uuid().optional(),
+    destinationLocationId: z.string().uuid().optional(),
+    blindReceipt: z.boolean().optional().default(false),
+    deliveryNoteNumber: z.string().trim().max(80).optional(),
+    invoiceNumber: z.string().trim().max(80).optional(),
+    receivedBy: z.string().min(1).max(120).default("Store Manager"),
+    notes: z.string().max(500).optional(),
+    partialDelivery: z.boolean().optional().default(false),
+    lines: z
+      .array(
+        z
+          .object({
+            productId: z.string().uuid(),
+            caseQty: z.number().int().min(1).max(1_000_000),
+            paidCases: z.number().int().min(0).max(100_000),
+            freeBonusCases: z.number().int().min(0).max(100_000).default(0),
+            looseUnits: z.number().int().min(0).max(100_000).optional().default(0),
+            invoiceLineTotalCents: z
+              .number()
+              .int()
+              .min(0)
+              .max(1_000_000_000)
+              .optional()
+              .default(0),
+            lotCode: z.string().max(64).optional(),
+            bestBeforeDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          })
+          .refine(
+            (l) => l.paidCases * l.caseQty + l.freeBonusCases * l.caseQty + l.looseUnits >= 1,
+            {
+              message:
+                "Each GRN line must receive at least 1 paid or bonus case, or at least 1 loose unit",
+            }
+          )
+      )
+      .min(1)
+      .max(500),
+  })
+  .refine((d) => d.blindReceipt || Boolean(d.invoiceNumber?.trim()), {
+    path: ["invoiceNumber"],
+    message: "Invoice number is required unless blindReceipt is true",
+  });
 
 export const LoginSchema = z.object({
   username: z.string().min(1).max(64),
@@ -367,6 +404,7 @@ export const ParseInvoiceSchema = z
     ]),
     base64Data: z.string().max(10_000_000).optional(),
     textContent: z.string().max(500_000).optional(),
+    poId: z.string().uuid().optional(),
   })
   .refine((d) => Boolean(d.base64Data || d.textContent), {
     message: "Either base64Data or textContent is required",
@@ -683,6 +721,7 @@ export const VerifySupervisorOverrideSchema = z.object({
     "no_sale_drawer",
     "cash_drop",
     "recall_override",
+    "stored_value_issue",
   ]),
   reason: z.string().trim().min(3).max(200),
   registerCode: z.string().trim().min(1).max(32).default("REG-01"),
@@ -696,4 +735,439 @@ export const VerifySupervisorOverrideSchema = z.object({
     })
     .optional(),
 });
+
+export const CreateSupplierInvoiceSchema = z.object({
+  supplierId: z.string().uuid(),
+  poId: z.string().uuid().nullable().optional(),
+  invoiceNumber: z.string().trim().min(1).max(80),
+  invoiceDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "invoiceDate must be YYYY-MM-DD")
+    .optional()
+    .default(() => new Date().toISOString().slice(0, 10)),
+  dueDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "dueDate must be YYYY-MM-DD")
+    .nullable()
+    .optional(),
+  notes: z.string().trim().max(500).nullable().optional(),
+  lines: z
+    .array(
+      z.object({
+        productId: z.string().uuid(),
+        invoicedQtyUnits: z.number().int().min(1).max(10_000_000),
+        invoicedUnitCostCents: z.number().int().min(0).max(1_000_000_000),
+        lineTotalCents: z.number().int().min(0).max(1_000_000_000).optional(),
+      })
+    )
+    .min(1)
+    .max(500),
+});
+
+export const ApDiscrepancyResolutionActionSchema = z.enum([
+  "disputed",
+  "credit_note_applied",
+  "short_pay_approved",
+  "overridden",
+  "written_off",
+]);
+
+export const ResolveApDiscrepancySchema = z
+  .object({
+    status: ApDiscrepancyResolutionActionSchema,
+    creditNoteNumber: z.string().trim().max(80).optional(),
+    adjustmentCents: z.number().int().min(0).max(1_000_000_000).optional(),
+    resolutionNote: z.string().trim().max(500).optional(),
+  })
+  .superRefine((d, ctx) => {
+    if (d.status === "overridden" && (d.resolutionNote?.trim().length ?? 0) < 8) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["resolutionNote"],
+        message: "Authorize Override requires a resolutionNote of at least 8 characters.",
+      });
+    }
+    if (d.status === "credit_note_applied" && (d.creditNoteNumber?.trim().length ?? 0) < 2) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["creditNoteNumber"],
+        message: "Credit note resolution requires a creditNoteNumber of at least 2 characters.",
+      });
+    }
+    if (d.status === "short_pay_approved" && (d.resolutionNote?.trim().length ?? 0) < 3) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["resolutionNote"],
+        message: "Short-pay approval requires a resolutionNote of at least 3 characters.",
+      });
+    }
+    if (
+      (d.status === "short_pay_approved" || d.status === "credit_note_applied") &&
+      d.adjustmentCents !== undefined &&
+      d.adjustmentCents < 1
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["adjustmentCents"],
+        message: "adjustmentCents must be at least 1 cent for short-pay or credit note resolution.",
+      });
+    }
+  });
+
+export const ApproveApPaymentSchema = z.object({
+  note: z.string().trim().max(500).optional(),
+});
+
+export const MarkApInvoicePaidSchema = z.object({
+  paymentReference: z.string().trim().min(2).max(120),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const RejectApInvoiceSchema = z.object({
+  reason: z.string().trim().max(500).optional(),
+});
+
+export const IssueStoredValueSchema = z.object({
+  accountType: z.enum(["gift_card", "store_credit", "paper_voucher"]).default("gift_card"),
+  initialBalanceCents: z.number().int().min(1).max(50_000_000),
+  currencyCode: z.enum(["USD", "KHR", "THB", "SGD", "EUR"]).optional().default("USD"),
+  customerId: z.string().uuid().nullable().optional(),
+  issuedSaleId: z.string().uuid().nullable().optional(),
+  supervisorOverrideId: z.string().uuid().nullable().optional(),
+  expiresAt: z.string().datetime().nullable().optional(),
+  validDays: z.number().int().min(1).max(3650).optional(),
+  note: z.string().trim().max(300).nullable().optional(),
+});
+
+export const ReloadStoredValueSchema = z.object({
+  amountCents: z.number().int().min(1).max(50_000_000),
+  note: z.string().trim().max(300).optional(),
+});
+
+export const UpdateStoredValueStatusSchema = z.object({
+  status: z.enum(["active", "frozen", "expired"]),
+  note: z.string().trim().max(300).optional(),
+});
+
+export const LookupStoredValueSchema = z.object({
+  code: z.string().trim().min(4).max(80),
+});
+
+export const CreateInventoryLocationSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(2)
+    .max(40)
+    .regex(/^[A-Z0-9_-]+$/i, "Location code must be alphanumeric with - or _"),
+  name: z.string().trim().min(2).max(120),
+  locationType: z.enum(["sales_floor", "backroom", "quarantine", "warehouse"]).default("backroom"),
+  isPosSelling: z.boolean().optional().default(false),
+});
+
+export const CreateStockTransferSchema = z
+  .object({
+    sourceLocationId: z.string().uuid(),
+    destinationLocationId: z.string().uuid(),
+    notes: z.string().trim().max(500).optional(),
+    lines: z
+      .array(
+        z.object({
+          productId: z.string().uuid(),
+          requestedUnits: z.number().int().min(1).max(10_000_000),
+        })
+      )
+      .min(1)
+      .max(200),
+  })
+  .refine((d) => d.sourceLocationId !== d.destinationLocationId, {
+    path: ["destinationLocationId"],
+    message: "Source and destination locations must be different.",
+  })
+  .refine((d) => new Set(d.lines.map((l) => l.productId)).size === d.lines.length, {
+    path: ["lines"],
+    message: "Transfer lines must reference each productId at most once.",
+  });
+
+export const ReceiveStockTransferSchema = z
+  .object({
+    notes: z.string().trim().max(500).optional(),
+    lines: z
+      .array(
+        z.object({
+          productId: z.string().uuid(),
+          receivedUnits: z.number().int().min(0).max(10_000_000),
+          damagedUnits: z.number().int().min(0).max(10_000_000).optional().default(0),
+        })
+      )
+      .min(1)
+      .max(200),
+  })
+  .refine((d) => new Set(d.lines.map((l) => l.productId)).size === d.lines.length, {
+    path: ["lines"],
+    message: "Receive lines must reference each productId at most once.",
+  });
+
+export const ResolveTransferDiscrepancySchema = z.object({
+  action: z.enum(["found_and_received", "written_off_transit_shrink", "recounted"]),
+  recountedUnits: z.number().int().min(0).max(10_000_000).optional(),
+  resolutionNote: z.string().trim().min(5).max(500),
+});
+
+// ============================================================================
+// UI PREFERENCES, USER FEEDBACK & AI VISUAL EDITOR SCHEMAS
+// ============================================================================
+
+function utf8ByteLength(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value) ?? "").length;
+}
+
+export const UiLayoutKeySchema = z
+  .string()
+  .regex(UI_LAYOUT_KEY_RE, "Layout key must match /^[a-z0-9_-]{1,64}$/i.");
+
+export const SaveUiLayoutSchema = z
+  .object({
+    elements: z
+      .array(z.record(z.string().max(128), z.unknown()))
+      .max(UI_LAYOUT_MAX_ELEMENTS, `elements exceeds ${UI_LAYOUT_MAX_ELEMENTS} entries`)
+      .optional(),
+    preferences: z.record(z.string().max(128), z.unknown()).optional(),
+    is_locked: z.boolean().optional().default(false),
+  })
+  .refine((val) => val.elements !== undefined || val.preferences !== undefined, {
+    message: "Provide either elements (array) or preferences (object).",
+  })
+  .refine(
+    (val) =>
+      utf8ByteLength(val.elements ?? val.preferences ?? {}) <= UI_LAYOUT_MAX_BYTES,
+    {
+      message: `UI layout payload exceeds ${UI_LAYOUT_MAX_BYTES} bytes (64 KiB) limit.`,
+    }
+  );
+
+export const FeedbackCategorySchema: z.ZodType<FeedbackCategory> = z.enum(
+  VALID_FEEDBACK_CATEGORIES as unknown as [FeedbackCategory, ...FeedbackCategory[]]
+);
+
+export const FeedbackPrioritySchema: z.ZodType<FeedbackPriority> = z.enum(
+  VALID_FEEDBACK_PRIORITIES as unknown as [FeedbackPriority, ...FeedbackPriority[]]
+);
+
+export const FeedbackStatusSchema: z.ZodType<FeedbackStatus> = z.enum(
+  VALID_FEEDBACK_STATUSES as unknown as [FeedbackStatus, ...FeedbackStatus[]]
+);
+
+export const CreateFeedbackSchema = z
+  .object({
+    mode: z.enum(["opinion", "kanban"]).optional(),
+    title: z.string().max(200).nullable().optional(),
+    prompt: z.string().max(10_000).optional(),
+    full_prompt: z.string().max(10_000).optional(),
+    category: FeedbackCategorySchema.optional().default("opinion"),
+    priority: FeedbackPrioritySchema.optional().default("normal"),
+    source_view: z.string().max(256).nullable().optional(),
+    source_route: z.string().max(256).nullable().optional(),
+    source_url: z.string().max(512).nullable().optional(),
+    department_scope: z.string().max(120).nullable().optional(),
+    viewport: z.string().max(64).nullable().optional(),
+    client_meta: z.record(z.string().max(64), z.unknown()).nullable().optional(),
+    client_meta_json: z.record(z.string().max(64), z.unknown()).nullable().optional(),
+  })
+  .refine(
+    (val) => {
+      const raw = val.full_prompt !== undefined ? val.full_prompt : val.prompt;
+      return typeof raw === "string" && raw.trim().length > 0;
+    },
+    {
+      path: ["prompt"],
+      message: "prompt (or full_prompt) is required.",
+    }
+  );
+
+export const UpdateFeedbackSchema = z
+  .object({
+    title: z.string().trim().min(1).max(120).optional(),
+    status: FeedbackStatusSchema.optional(),
+    priority: FeedbackPrioritySchema.optional(),
+    category: FeedbackCategorySchema.optional(),
+    triage_note: z.string().max(1_000).nullable().optional(),
+    department_scope: z.string().max(120).nullable().optional(),
+  })
+  .refine(
+    (val) =>
+      val.title !== undefined ||
+      val.status !== undefined ||
+      val.priority !== undefined ||
+      val.category !== undefined ||
+      val.triage_note !== undefined ||
+      val.department_scope !== undefined,
+    {
+      message: "At least one feedback field must be provided.",
+    }
+  );
+
+export const VisualEditScopeSchema = z.enum(["instance", "component", "page"]);
+export const ProposalGenerationModeSchema = z.enum(["auto", "local", "gemini", "model_router"]);
+
+export const VisualEditProposeSchema = z.object({
+  componentId: z.string().trim().min(1).max(120),
+  route: z.string().trim().max(200).optional().default("/overview"),
+  scope: VisualEditScopeSchema.optional().default("component"),
+  prompt: z.string().trim().min(1).max(2_000),
+  annotations: z.array(z.unknown()).max(24).optional(),
+  mode: ProposalGenerationModeSchema.optional().default("auto"),
+});
+
+export const VisualEditRefineSchema = z.object({
+  prompt: z.string().trim().min(1).max(2_000),
+  annotations: z.array(z.unknown()).max(24).optional(),
+  mode: ProposalGenerationModeSchema.optional().default("auto"),
+});
+
+export const VisualEditApplySchema = z.object({
+  baseRevision: z.number().int().min(0).optional(),
+});
+
+export const PosConnectorProviderSchema: z.ZodType<PosConnectorProvider> = z.enum([
+  "generic_webhook",
+  "loyverse",
+  "square",
+  "odoo_pos",
+  "custom_rest",
+]);
+
+export const PosConnectorStatusSchema: z.ZodType<PosConnectorStatus> = z.enum([
+  "active",
+  "paused",
+  "revoked",
+]);
+
+export const PosSyncEventTypeSchema: z.ZodType<PosSyncEventType> = z.enum([
+  "sale",
+  "refund",
+  "void",
+]);
+
+export const CreatePosConnectorSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  code: z
+    .string()
+    .trim()
+    .min(2)
+    .max(40)
+    .regex(
+      /^[A-Za-z0-9_-]+$/,
+      "Connector code must contain only letters, numbers, hyphens, or underscores."
+    ),
+  provider: PosConnectorProviderSchema.optional().default("generic_webhook"),
+  locationId: z.string().uuid().nullable().optional(),
+});
+
+export const UpdatePosConnectorStatusSchema = z.object({
+  status: PosConnectorStatusSchema,
+});
+
+export const ExternalPosSaleLineSchema = z
+  .object({
+    barcode: z.string().trim().min(1).max(64).optional(),
+    sku: z.string().trim().min(1).max(64).optional(),
+    qty: z.number().int().min(1).max(100_000),
+    unitPriceCents: z.number().int().min(0).max(100_000_000).optional(),
+  })
+  .refine((l) => Boolean(l.barcode || l.sku), {
+    message: "Each line must include either barcode or sku.",
+  });
+
+export const ExternalPosSaleEventSchema = z.object({
+  externalReceiptId: z.string().trim().min(1).max(120),
+  eventType: PosSyncEventTypeSchema.optional().default("sale"),
+  registerCode: z.string().trim().min(1).max(40).optional().default("EXT-01"),
+  soldAt: z.string().datetime({ offset: true }).optional(),
+  cashierName: z.string().trim().min(1).max(120).optional(),
+  lines: z.array(ExternalPosSaleLineSchema).min(1).max(250),
+});
+
+export const ExternalPosBatchSchema = z.object({
+  events: z.array(ExternalPosSaleEventSchema).min(1).max(100),
+});
+
+export const SimulatePosConnectorSaleSchema = z
+  .object({
+    productId: z.string().uuid().optional(),
+    barcode: z.string().trim().min(1).max(64).optional(),
+    sku: z.string().trim().min(1).max(64).optional(),
+    qty: z.number().int().min(1).max(10_000).optional().default(1),
+    eventType: PosSyncEventTypeSchema.optional().default("sale"),
+    registerCode: z.string().trim().min(1).max(40).optional(),
+  })
+  .refine((v) => Boolean(v.productId || v.barcode || v.sku), {
+    message: "Provide productId, barcode, or sku for test event simulation.",
+  });
+
+export const UpdateReorderThresholdSchema = z.object({
+  reorderPointUnits: z.number().int().min(0).max(1_000_000),
+  targetStockUnits: z.number().int().min(1).max(5_000_000).nullable().optional(),
+});
+
+export const UpdateLowStockAlertSchema = z.object({
+  status: z.enum(["acknowledged", "snoozed", "resolved"]),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const BulkCreatePoFromAlertsSchema = z.object({
+  alertIds: z.array(z.string().uuid()).min(1).max(200),
+  notes: z.string().trim().max(500).optional(),
+});
+
+export const UxTelemetryEventTypeSchema: z.ZodType<UxTelemetryEventType> = z.enum(
+  UX_TELEMETRY_EVENT_TYPES
+);
+
+export const UxViewportClassSchema: z.ZodType<UxViewportClass> = z.enum(UX_VIEWPORT_CLASSES);
+
+export const UxTelemetryEventInputSchema = z.object({
+  sessionKey: z.string().trim().min(8).max(80),
+  eventType: UxTelemetryEventTypeSchema,
+  featureKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(80)
+    .regex(/^[a-z0-9:_-]+$/i, "featureKey may contain only letters, digits, colons, underscores, or hyphens."),
+  viewKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(60)
+    .regex(/^[a-z0-9_-]+$/i, "viewKey may contain only letters, digits, underscores, or hyphens."),
+  subTab: z.string().trim().min(1).max(60).nullable().optional(),
+  targetId: z.string().trim().max(160).nullable().optional(),
+  targetLabel: z.string().trim().max(160).nullable().optional(),
+  durationMs: z.number().int().min(0).max(3_600_000).nullable().optional(),
+  statusCode: z.number().int().min(100).max(599).nullable().optional(),
+  errorCode: z.string().trim().max(80).nullable().optional(),
+  viewportClass: UxViewportClassSchema.optional().default("desktop"),
+  themeId: z.string().trim().max(64).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+  occurredAt: z.string().datetime({ offset: true }).optional(),
+});
+
+export const IngestUxTelemetryBatchSchema = z.object({
+  events: z.array(UxTelemetryEventInputSchema).min(1).max(50),
+});
+
+export const UxTelemetryQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(90).optional().default(30),
+  role: z
+    .enum(["all", "owner", "manager", "cashier", "stock_clerk", "accountant"])
+    .optional()
+    .default("all"),
+});
+
+export const PurgeUxTelemetrySchema = z.object({
+  olderThanDays: z.coerce.number().int().min(0).max(365).optional().default(90),
+});
+
+
 

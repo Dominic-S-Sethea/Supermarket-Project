@@ -90,11 +90,11 @@ function varianceStatusClass(status: string): string {
 }
 
 export function SupplierMatchTab({
-  canManage,
+  canManage = true,
   onFeedback,
   onError,
 }: {
-  canManage: boolean;
+  canManage?: boolean;
   onFeedback: (msg: string) => void;
   onError: (msg: string) => void;
 }) {
@@ -150,7 +150,7 @@ export function SupplierMatchTab({
     variance: GrnVariance,
     nextStatus: "disputed" | "resolved_credit_note" | "written_off"
   ) => {
-    if (busyId) return;
+    if (!canManage || busyId) return;
     setBusyId(`${variance.id}-${nextStatus}`);
     try {
       const note =
@@ -176,6 +176,14 @@ export function SupplierMatchTab({
 
   return (
     <div className="stack-md" style={{ gap: 20 }}>
+      <div className="banner banner-amber" role="note">
+        <span>
+          <strong>Finance &amp; AP Workflow:</strong> Dock variances below track physical receiving discrepancies against Purchase Orders. Use the{" "}
+          <strong>AP &amp; 3-Way Match</strong> tab for supplier invoice payment holds, credit note adjustments, overrides, and payment approvals.
+          {!canManage && " (Dock variance resolution controls are read-only for your role.)"}
+        </span>
+      </div>
+
       <div className="kpi-strip">
         <div className="kpi-tile">
           <div className="kpi-label">Avg Supplier OTIF (90d)</div>

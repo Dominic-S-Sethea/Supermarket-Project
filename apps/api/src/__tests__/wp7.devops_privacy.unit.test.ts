@@ -51,11 +51,15 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
 
   it("pins container base digests, enables container read_only + discrete PG*, and bundles migrations", () => {
     const dfApi = fs.readFileSync(path.join(repoRoot, "infra", "Dockerfile.api"), "utf8");
+    const dfMcp = fs.readFileSync(path.join(repoRoot, "infra", "Dockerfile.mcp"), "utf8");
     const dfWeb = fs.readFileSync(path.join(repoRoot, "infra", "Dockerfile.web"), "utf8");
     const dfAnalytics = fs.readFileSync(path.join(repoRoot, "infra", "Dockerfile.analytics"), "utf8");
     expect(dfApi).toContain("node:22-alpine@sha256:");
     expect(dfApi).toContain("./apps/api/drizzle");
     expect(dfApi).toContain("rm -rf /usr/local/lib/node_modules/npm");
+    expect(dfMcp).toContain("node:22-alpine@sha256:");
+    expect(dfMcp).toContain("./apps/mcp-server/dist");
+    expect(dfMcp).toContain("rm -rf /usr/local/lib/node_modules/npm");
     expect(dfWeb).toContain("nginxinc/nginx-unprivileged:1.27-alpine@sha256:");
     expect(dfWeb).toContain("apk upgrade --no-cache");
     expect(dfWeb).toContain("USER 101");
@@ -151,6 +155,7 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
       "PGDATABASE",
       "AUTH_SECRET",
       "AUTH_SECRET_PREVIOUS",
+      "FISCAL_SIGNING_SECRET",
       "PAYMENT_WEBHOOK_SECRET",
       "ANALYTICS_WORKER_TOKEN",
       "ANALYTICS_STATEMENT_TIMEOUT_MS",
@@ -191,6 +196,7 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     expect(prodTemplate).toContain("NODE_ENV=production");
     expect(prodTemplate).toContain("POSTGRES_PASSWORD=<GENERATE_");
     expect(prodTemplate).toContain("AUTH_SECRET=<GENERATE_");
+    expect(prodTemplate).toContain("FISCAL_SIGNING_SECRET=<GENERATE_");
     expect(prodTemplate).toContain("ANALYTICS_WORKER_TOKEN=<GENERATE_");
     expect(prodTemplate).toContain("PAYMENT_WEBHOOK_SECRET=<GENERATE_");
     expect(prodTemplate).toContain("ENABLE_SANDBOX_PAYMENT_SIMULATION=false");
@@ -201,6 +207,7 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     const prodCompose = fs.readFileSync(path.join(repoRoot, "infra", "docker-compose.prod.yml"), "utf8");
     expect(prodCompose).toContain("migrate:");
     expect(prodCompose).toContain("migrateProd.js");
+    expect(prodCompose).toContain("FISCAL_SIGNING_SECRET: ${FISCAL_SIGNING_SECRET:?");
     expect(prodCompose).toContain("PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?");
     expect(prodCompose).toContain("ENABLE_OPENAPI_DOCS: ${ENABLE_OPENAPI_DOCS:-false}");
     expect(prodCompose).toContain("STORE_TIMEZONE:");
@@ -208,6 +215,7 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     const nginxConf = fs.readFileSync(path.join(repoRoot, "infra", "nginx.conf"), "utf8");
     expect(nginxConf).toContain("server_tokens off;");
     expect(nginxConf).toContain("location = /api/ai/chat/stream");
+    expect(nginxConf).toContain("location = /api/events/stock-stream");
     expect(nginxConf).toContain("location = /index.html");
 
     const secYml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "security.yml"), "utf8");
@@ -230,6 +238,7 @@ describe("WP-7 supply chain, DevOps hardening, privacy & docs alignment", () => 
     expect(syncRules).not.toContain("avg_cost_cents");
     expect(syncRules).not.toContain("unit_cost_cents");
     expect(syncRules).not.toContain("min_margin_bp");
+    expect(syncRules).not.toContain("min_margin_guard_bp");
     expect(syncRules).not.toContain("FROM users");
 
     expect(escposRs).toContain("encode_cp858");

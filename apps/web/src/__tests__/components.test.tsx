@@ -1222,6 +1222,127 @@ describe("Audit V1.0 Frontend Remediation Regression Suite (FE-03, FE-05, FE-06,
   });
 });
 
+describe("Wave 2B UX Hardening & RBAC UI regressions", () => {
+  it("restores focus to #login-pin after 401 authentication failure", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "Invalid PIN" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    render(<LoginScreen onLoggedIn={vi.fn()} />);
+
+    const userInput = screen.getByLabelText(/Username/i);
+    const pinInput = screen.getByLabelText(/Staff PIN/i);
+    const submitBtn = screen.getByRole("button", { name: /Sign In/i });
+
+    fireEvent.change(userInput, { target: { value: "cashier1" } });
+    fireEvent.change(pinInput, { target: { value: "0000" } });
+    submitBtn.focus();
+    fireEvent.click(submitBtn);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Invalid PIN/i);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(pinInput);
+    });
+  });
+
+  it("hides Base Cost and Margin columns in CatalogView for stock_clerk and cashier", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          total: 1,
+          pageSize: 40,
+          items: [
+            {
+              id: "prod-1",
+              sku: "BEV-0001",
+              name: "Sparkling Water 500ml",
+              brand: "Alpine",
+              categoryId: "cat-1",
+              categoryName: "Water",
+              departmentId: "d1",
+              departmentName: "Beverages",
+              taxRateId: "t1",
+              taxRateBp: 0,
+              taxInclusive: true,
+              baseUnitLabel: "ea",
+              unitMode: "each",
+              pluCode: null,
+              defaultTareGrams: 0,
+              netContentAmount: 500,
+              netContentUnit: "ml",
+              allergens: [],
+              recalled: false,
+              recallReason: null,
+              requiresAgeCheck: false,
+              aisleLocation: "A1",
+              active: true,
+              avgCostCents: 60,
+              marginBp: 4000,
+              minMarginBp: 1500,
+              primarySellPriceCents: 150,
+              onHandUnits: 24,
+              segment: "AX",
+              barcodes: [
+                {
+                  id: "bc-1",
+                  barcode: "8850000000014",
+                  packQty: 1,
+                  packLabel: "Single Bottle",
+                  sellPriceCents: 150,
+                  isPrimary: true,
+                  isOrderableCase: false,
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    render(<CatalogView departments={[{ id: "d1", name: "Beverages" }]} userRole="stock_clerk" />);
+
+    await screen.findByRole("button", { name: /Inspect Sparkling Water 500ml/i });
+    expect(screen.queryByRole("columnheader", { name: /Base Cost/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: /^Margin$/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("$0.60")).not.toBeInTheDocument();
+  });
+
+  it("renders blind-count verification notice in ShiftCloseModal when expectedCashCents is redacted", () => {
+    render(
+      <ShiftCloseModal
+        open
+        activeShift={{
+          id: "shift-1",
+          registerCode: "REG-01",
+          openingFloatCents: 30000,
+          openedAt: "2026-12-01T08:00:00.000Z",
+        }}
+        blindCashInput="300.00"
+        fallbackFloatInput="300.00"
+        closingShift={false}
+        shiftError={null}
+        zReportResult={{
+          zReportNo: "Z-999999-ABCD",
+          blindCountedCashCents: 30000,
+        }}
+        onBlindCashChange={vi.fn()}
+        onFallbackFloatChange={vi.fn()}
+        onSubmit={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Z-REPORT: Z-999999-ABCD/i)).toBeInTheDocument();
+    expect(screen.getByText(/Blind count submitted for manager verification\./i)).toBeInTheDocument();
+    expect(screen.queryByText(/Expected Cash:/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Variance:/i)).not.toBeInTheDocument();
+  });
+});
+
 
 
 

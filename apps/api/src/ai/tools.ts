@@ -225,6 +225,14 @@ export const COPILOT_TOOLS: CopilotToolDefinition[] = [
         bundlePriceCents: { type: "integer", description: "Fixed bundle price in cents for mix_and_match." },
         buyQty: { type: "integer", description: "Buy X for bogo." },
         getQty: { type: "integer", description: "Get Y for bogo." },
+        minBasketCents: {
+          type: "integer",
+          description: "Minimum eligible basket subtotal in cents for basket_threshold.",
+        },
+        flatDiscountCents: {
+          type: "integer",
+          description: "Flat discount in cents for basket_threshold.",
+        },
         minMarginGuardBp: {
           type: "integer",
           description: "Minimum net margin guard in basis points (default 1000 = 10%).",
@@ -1049,6 +1057,12 @@ async function executeCopilotToolInner(
       if (promoName.length < 2) {
         return { error: "Promotion name must be at least 2 characters." };
       }
+      if (args.minMarginGuardBp !== undefined && args.minMarginGuardBp !== null) {
+        const explicitMarginGuard = finiteIntInRange(args.minMarginGuardBp, 0, 9500);
+        if (explicitMarginGuard === null || explicitMarginGuard < 500) {
+          return { error: "minMarginGuardBp must be at least 500 (5.0% net margin floor)." };
+        }
+      }
       const minMarginGuardBp = finiteIntInRange(args.minMarginGuardBp, 0, 9500) ?? 1000;
       if (minMarginGuardBp < 500) {
         return { error: "minMarginGuardBp must be at least 500 (5.0% net margin floor)." };
@@ -1135,6 +1149,38 @@ async function executeCopilotToolInner(
       const getQty = finiteIntInRange(args.getQty, 1, 50);
       if (getQty !== null) rulesJson.getQty = getQty;
 
+      const minBasketCents = finiteIntInRange(args.minBasketCents, 1, 100_000_000);
+      if (args.minBasketCents !== undefined && args.minBasketCents !== null && minBasketCents === null) {
+        return { error: "minBasketCents must be a positive integer." };
+      }
+      if (minBasketCents !== null) rulesJson.minBasketCents = minBasketCents;
+
+      const flatDiscountCents = finiteIntInRange(args.flatDiscountCents, 1, 100_000_000);
+      if (
+        args.flatDiscountCents !== undefined &&
+        args.flatDiscountCents !== null &&
+        flatDiscountCents === null
+      ) {
+        return { error: "flatDiscountCents must be a positive integer." };
+      }
+      if (flatDiscountCents !== null) rulesJson.flatDiscountCents = flatDiscountCents;
+
+      if (promoType === "basket_threshold") {
+        if (minBasketCents === null || flatDiscountCents === null) {
+          return {
+            error: "basket_threshold promotions require positive minBasketCents and flatDiscountCents.",
+          };
+        }
+      }
+      if (minBasketCents !== null && flatDiscountCents !== null) {
+        const effectiveBasketDiscountBp = Math.round((flatDiscountCents * 10000) / minBasketCents);
+        if (effectiveBasketDiscountBp > env.aiMaxPromoDiscountBp) {
+          return {
+            error: `Basket discount (${effectiveBasketDiscountBp} bp = ${formatMoney(flatDiscountCents)} off ${formatMoney(minBasketCents)}) exceeds AI safety limit (${env.aiMaxPromoDiscountBp} bp).`,
+          };
+        }
+      }
+
       if (promoType === "bogo") {
         const effBuy = buyQty ?? 0;
         const effGet = getQty ?? 0;
@@ -1192,12 +1238,35 @@ async function executeCopilotToolInner(
         };
       }
 
-      const qtyPerLine =
+      if (bundlePriceCents !== null) {
+        const effBundleQty = Math.max(1, requiredQty ?? 2);
+        for (const p of sampleProds) {
+          const regularBundleCents = p.sellPriceCents * effBundleQty;
+          if (regularBundleCents > 0 && bundlePriceCents < regularBundleCents) {
+            const impliedBundleDiscountBp = Math.round(
+              ((regularBundleCents - bundlePriceCents) * 10000) / regularBundleCents
+            );
+            if (impliedBundleDiscountBp > env.aiMaxPromoDiscountBp) {
+              return {
+                error: `bundlePriceCents (${formatMoney(bundlePriceCents)} for ${effBundleQty}) implies ${impliedBundleDiscountBp} bp discount on ${p.sku}, exceeding AI safety limit (${env.aiMaxPromoDiscountBp} bp).`,
+              };
+            }
+          }
+        }
+      }
+
+      let qtyPerLine =
         promoType === "bogo"
           ? (buyQty ?? 2) + (getQty ?? 1)
           : promoType === "tier_price" || promoType === "mix_and_match"
             ? Math.max(1, requiredQty ?? 2)
             : 1;
+      if (promoType === "basket_threshold" && minBasketCents !== null) {
+        const singlePassTotal = sampleProds.reduce((sum, p) => sum + p.sellPriceCents, 0);
+        if (singlePassTotal > 0 && singlePassTotal < minBasketCents) {
+          qtyPerLine = Math.max(qtyPerLine, Math.ceil(minBasketCents / singlePassTotal));
+        }
+      }
 
       const sampleCart: CartInputLine[] = sampleProds.map((p, idx) => ({
         lineKey: `sim-${idx}`,
@@ -1271,6 +1340,8 @@ async function executeCopilotToolInner(
         targetSkus: sampleProds.map((p) => p.sku),
         ...(discountBp !== null ? { discountPct: `${(discountBp / 100).toFixed(1)}%` } : {}),
         ...(bundlePriceCents !== null ? { bundlePriceUsd: formatMoney(bundlePriceCents) } : {}),
+        ...(minBasketCents !== null ? { minBasketUsd: formatMoney(minBasketCents) } : {}),
+        ...(flatDiscountCents !== null ? { flatDiscountUsd: formatMoney(flatDiscountCents) } : {}),
         daypartWindow: daypartLabel,
         minMarginFloor: formatBp(minMarginGuardBp),
         sampleSubtotalUsd: formatMoney(sim.subtotalBeforeDiscountCents),

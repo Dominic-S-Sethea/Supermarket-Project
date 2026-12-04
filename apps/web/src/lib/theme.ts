@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useOptionalTheme } from "../theme/ThemeProvider";
 
 export type ThemeId = "navy" | "dark" | "light";
 
@@ -83,18 +84,30 @@ export function persistTheme(theme: ThemeId): void {
 }
 
 export function useTheme() {
+  const pmTheme = useOptionalTheme();
   const [theme, setThemeState] = useState<ThemeId>(() => readStoredTheme());
 
   useEffect(() => {
+    if (pmTheme) return;
     if (typeof document !== "undefined" && document.documentElement.dataset.theme === theme) return;
     applyTheme(theme);
-  }, [theme]);
+  }, [pmTheme, theme]);
 
-  const setTheme = useCallback((next: ThemeId) => {
-    setThemeState(next);
-    applyTheme(next);
-    persistTheme(next);
-  }, []);
+  const setTheme = useCallback(
+    (next: ThemeId) => {
+      if (pmTheme) {
+        pmTheme.setQuickTheme(next);
+        return;
+      }
+      setThemeState(next);
+      applyTheme(next);
+      persistTheme(next);
+    },
+    [pmTheme],
+  );
 
-  return { theme, setTheme };
+  return {
+    theme: pmTheme ? pmTheme.quickTheme : theme,
+    setTheme,
+  };
 }

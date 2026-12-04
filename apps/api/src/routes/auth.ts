@@ -6,10 +6,18 @@ import {
   VerifySupervisorOverrideSchema,
   type UserRole,
 } from "@supermarket/shared";
-import { and, eq, isNull, ne } from "drizzle-orm";
+import { and, eq, gt, isNull, ne } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { env } from "../config/env.js";
-import { auditLogs, db, supervisorOverrides, userSessions, users } from "../db/index.js";
+import {
+  auditLogs,
+  db,
+  mcpOauthCodes,
+  mcpOauthTokens,
+  supervisorOverrides,
+  userSessions,
+  users,
+} from "../db/index.js";
 import {
   hashPin,
   requireAuth,
@@ -206,6 +214,7 @@ export async function authRoutes(app: FastifyInstance) {
       clearLoginFailures(actor.username, req.ip);
       const nextHash = await hashPin(parsed.data.newPin);
       const revokedCount = await db.transaction(async (tx) => {
+        const now = new Date();
         await tx.update(users).set({ pinHash: nextHash }).where(eq(users.id, actor.id));
         const otherCond = req.sessionJti
           ? and(
@@ -216,16 +225,39 @@ export async function authRoutes(app: FastifyInstance) {
           : and(eq(userSessions.userId, actor.id), isNull(userSessions.revokedAt));
         const revoked = await tx
           .update(userSessions)
-          .set({ revokedAt: new Date() })
+          .set({ revokedAt: now })
           .where(otherCond)
           .returning({ jti: userSessions.jti });
+
+        const revokedMcpTokens = await tx
+          .update(mcpOauthTokens)
+          .set({ revokedAt: now })
+          .where(and(eq(mcpOauthTokens.userId, actor.id), isNull(mcpOauthTokens.revokedAt)))
+          .returning({ jti: mcpOauthTokens.jti });
+
+        const expiredMcpCodes = await tx
+          .update(mcpOauthCodes)
+          .set({ expiresAt: now })
+          .where(
+            and(
+              eq(mcpOauthCodes.userId, actor.id),
+              isNull(mcpOauthCodes.consumedAt),
+              gt(mcpOauthCodes.expiresAt, now)
+            )
+          )
+          .returning({ codeHash: mcpOauthCodes.codeHash });
 
         await tx.insert(auditLogs).values({
           actor: actor.fullName,
           action: "pin_change",
           entityType: "user",
           entityId: actor.id,
-          detailsJson: { username: actor.username, otherSessionsRevoked: revoked.length },
+          detailsJson: {
+            username: actor.username,
+            otherSessionsRevoked: revoked.length,
+            mcpOauthTokensRevoked: revokedMcpTokens.length,
+            mcpOauthCodesExpired: expiredMcpCodes.length,
+          },
         });
         return revoked.length;
       });

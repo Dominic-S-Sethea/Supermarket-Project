@@ -7,7 +7,9 @@ import {
   deriveWeightFromPriceGrams,
   evaluateCart,
   generateUuidV7,
+  maskStoredValueCode,
   normalizePluCode,
+  normalizeStoredValueCode,
   parseScaleBarcode,
   PosSaleUploadSchema,
   type CartInputLine,
@@ -22,6 +24,7 @@ import {
   categories,
   customers,
   db,
+  fiscalJournalEntries,
   inventoryBatches,
   loyaltyLedger,
   paymentIntents,
@@ -40,12 +43,90 @@ import {
 import { getPgErrorCode } from "../app.js";
 import { env } from "../config/env.js";
 import { getHourInTimezone, validateSoldAtBounds } from "../lib/helpers.js";
+import { emitStockUpdated } from "../lib/liveEvents.js";
+import { adjustLocationStockTx, getDefaultSellingLocationIdTx } from "../lib/locationStock.js";
 import { depleteFefoBatchesTx } from "../lib/stockLedger.js";
 import { requireRole } from "../plugins/auth.js";
+import { appendFiscalJournalEntryTx } from "../services/fiscal.js";
+import {
+  evaluateLowStockAlertsForProductsTx,
+  publishLowStockEvalEvents,
+  type LowStockEvaluationResult,
+} from "../services/lowStock.js";
 import { getOrCreateStoreSettings } from "../services/payments.js";
 import { posParkedRoutes } from "./posParked.js";
 import { posPaymentRoutes } from "./posPayments.js";
 import { posShiftRoutes } from "./posShifts.js";
+import {
+  issueStoreCreditRefundTx,
+  redeemStoredValueTx,
+  reverseStoredValueForVoidTx,
+} from "./storedValue.js";
+
+class PosTxRollbackError extends Error {
+  constructor(
+    public readonly status: 400 | 403 | 404 | 409,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+const BOOTSTRAP_VERSION_CACHE_TTL_MS = 10_000;
+let bootstrapVersionCache: {
+  expiresAt: number;
+  vRow: Record<string, string>;
+} | null = null;
+
+export function invalidatePosBootstrapCache(): void {
+  bootstrapVersionCache = null;
+}
+
+type IdempotentSaleRow = {
+  id: string;
+  receiptNo: string;
+  kind: string;
+  registerCode: string;
+  cashierUserId: string | null;
+  totalCents: number;
+  fiscalSeq: number | null;
+  fiscalSignature: string | null;
+};
+
+function validateIdempotentReplay(
+  existing: IdempotentSaleRow,
+  payload: {
+    receiptNo: string;
+    kind: string;
+    registerCode: string;
+  },
+  expectedTotalCents: number,
+  actor: { id: string; role: string }
+): { status: 403 | 409; message: string } | null {
+  if (
+    actor.role === "cashier" &&
+    existing.cashierUserId &&
+    existing.cashierUserId !== actor.id
+  ) {
+    return {
+      status: 403,
+      message: "Cashiers cannot replay or read another cashier's receipt.",
+    };
+  }
+  if (
+    existing.kind !== payload.kind ||
+    existing.receiptNo !== payload.receiptNo ||
+    existing.registerCode !== payload.registerCode ||
+    existing.totalCents !== expectedTotalCents
+  ) {
+    return {
+      status: 409,
+      message:
+        "Idempotent sale ID mismatch: receipt number, kind, register, or total does not match the committed transaction.",
+    };
+  }
+  return null;
+}
 
 export async function posRoutes(app: FastifyInstance) {
   await posShiftRoutes(app);
@@ -57,22 +138,37 @@ export async function posRoutes(app: FastifyInstance) {
     "/api/pos/bootstrap",
     { preHandler: [requireRole(["owner", "manager", "cashier"])] },
     async (req, reply) => {
+      const actor = req.authUser!;
+      const isCashier = actor.role === "cashier";
+      const roleBucket = isCashier ? "cashier" : "staff";
       const settings = await getOrCreateStoreSettings();
-      const verRes = await db.execute(sql`
-        SELECT
-          (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || count(*) FILTER (WHERE recalled = true)::text || ':' || coalesce(sum(avg_cost_cents)::text, '0') FROM products WHERE active = true) AS p_ver,
-          (SELECT count(*)::text || ':' || coalesce(sum(pb.sell_price_cents)::text, '0') || ':' || coalesce(sum(pb.pack_qty)::text, '0') FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE p.active = true) AS b_ver,
-          (SELECT count(*)::text || ':' || coalesce(max(starts_at)::text, '') || ':' || coalesce(max(ends_at)::text, '') || ':' || coalesce(sum(coalesce(min_margin_guard_bp, 0))::text, '0') FROM promotions WHERE active = true) AS pr_ver,
-          (SELECT count(*)::text FROM tax_rates) AS t_ver,
-          (SELECT count(*)::text FROM categories) AS c_ver,
-          (SELECT coalesce(max(computed_at)::text, '') FROM analytics_basket_rules) AS r_ver,
-          (SELECT coalesce(max(updated_at)::text, '') FROM store_settings) AS s_ver
-      `);
-      const vRow = (verRes.rows[0] ?? {}) as Record<string, string>;
+      const nowMs = Date.now();
+      let vRow: Record<string, string>;
+      if (!env.isTest && bootstrapVersionCache && bootstrapVersionCache.expiresAt > nowMs) {
+        vRow = bootstrapVersionCache.vRow;
+      } else {
+        const verRes = await db.execute(sql`
+          SELECT
+            (SELECT count(*)::text || ':' || coalesce(max(updated_at)::text, '') || ':' || count(*) FILTER (WHERE recalled = true)::text || ':' || coalesce(sum(avg_cost_cents)::text, '0') FROM products WHERE active = true) AS p_ver,
+            (SELECT count(*)::text || ':' || coalesce(sum(pb.sell_price_cents)::text, '0') || ':' || coalesce(sum(pb.pack_qty)::text, '0') FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE p.active = true) AS b_ver,
+            (SELECT count(*)::text || ':' || coalesce(max(starts_at)::text, '') || ':' || coalesce(max(ends_at)::text, '') || ':' || coalesce(sum(coalesce(min_margin_guard_bp, 0))::text, '0') FROM promotions WHERE active = true) AS pr_ver,
+            (SELECT count(*)::text FROM tax_rates) AS t_ver,
+            (SELECT count(*)::text FROM categories) AS c_ver,
+            (SELECT coalesce(max(computed_at)::text, '') FROM analytics_basket_rules) AS r_ver,
+            (SELECT coalesce(max(updated_at)::text, '') FROM store_settings) AS s_ver
+        `);
+        vRow = (verRes.rows[0] ?? {}) as Record<string, string>;
+        if (!env.isTest) {
+          bootstrapVersionCache = {
+            expiresAt: nowMs + BOOTSTRAP_VERSION_CACHE_TTL_MS,
+            vRow,
+          };
+        }
+      }
       const etagHash = crypto
         .createHash("sha256")
         .update(
-          `pos-v2|${vRow.p_ver}|${vRow.b_ver}|${vRow.pr_ver}|${vRow.t_ver}|${vRow.c_ver}|${vRow.r_ver}|${vRow.s_ver}`
+          `pos-v3|${roleBucket}|${vRow.p_ver}|${vRow.b_ver}|${vRow.pr_ver}|${vRow.t_ver}|${vRow.c_ver}|${vRow.r_ver}|${vRow.s_ver}`
         )
         .digest("hex")
         .slice(0, 24);
@@ -139,12 +235,12 @@ export async function posRoutes(app: FastifyInstance) {
           .limit(65),
       ]);
 
-      // Pre-compute opaque per-product minimum net unit price floors for active promotions with
-      // minMarginGuardBp so POS terminals enforce exact margin-guard clamping without receiving avgCostCents (FE-02)
+      // Pre-compute opaque per-product minimum net unit price floors for scoped active promotions
+      // with minMarginGuardBp without exposing wholesale avgCostCents or basis points to cashiers
       const enrichedPromos = promos.map((pr) => {
         const rulesObj = (pr.rulesJson ?? {}) as Record<string, unknown>;
         if (pr.minMarginGuardBp === null || pr.minMarginGuardBp === undefined) {
-          return pr;
+          return isCashier ? { ...pr, minMarginGuardBp: null } : pr;
         }
         const denom = Math.max(1, 10000 - pr.minMarginGuardBp);
         const prodIdSet = Array.isArray(rulesObj.productIds)
@@ -154,19 +250,20 @@ export async function posRoutes(app: FastifyInstance) {
           ? new Set((rulesObj.categoryIds as unknown[]).map(String))
           : null;
         const hasScope = Boolean((prodIdSet && prodIdSet.size > 0) || (catIdSet && catIdSet.size > 0));
+        if (!hasScope) {
+          return isCashier ? { ...pr, minMarginGuardBp: null } : pr;
+        }
         const minNetUnitCentsByProduct: Record<string, number> = {};
         for (const p of prodsRaw) {
           if (p.avgCostCents <= 0) continue;
-          if (
-            hasScope &&
-            !(prodIdSet?.has(p.id) || catIdSet?.has(p.categoryId))
-          ) {
+          if (!(prodIdSet?.has(p.id) || catIdSet?.has(p.categoryId))) {
             continue;
           }
           minNetUnitCentsByProduct[p.id] = Math.ceil((p.avgCostCents * 10000) / denom);
         }
         return {
           ...pr,
+          ...(isCashier ? { minMarginGuardBp: null } : {}),
           rulesJson: {
             ...rulesObj,
             minNetUnitCentsByProduct,
@@ -219,22 +316,42 @@ export async function posRoutes(app: FastifyInstance) {
       }
 
       // Early idempotency check before live price/recall/coupon validations so offline retries stay immune to catalog edits
+      const payloadPaidTotalCents = payload.payments.reduce((s, p) => s + p.amountCents, 0);
       const [alreadySaved] = await db
         .select({
           id: sales.id,
           receiptNo: sales.receiptNo,
+          kind: sales.kind,
+          registerCode: sales.registerCode,
+          cashierUserId: sales.cashierUserId,
           totalCents: sales.totalCents,
+          fiscalSeq: fiscalJournalEntries.fiscalSeq,
+          fiscalSignature: fiscalJournalEntries.fiscalSignature,
         })
         .from(sales)
+        .leftJoin(fiscalJournalEntries, eq(fiscalJournalEntries.saleId, sales.id))
         .where(eq(sales.id, payload.id))
         .limit(1);
       if (alreadySaved) {
+        const replayErr = validateIdempotentReplay(
+          alreadySaved,
+          payload,
+          payloadPaidTotalCents,
+          actor
+        );
+        if (replayErr) {
+          return reply.status(replayErr.status).send({ error: replayErr.message });
+        }
         return reply.status(200).send({
           id: alreadySaved.id,
           receiptNo: alreadySaved.receiptNo,
           duplicate: true,
           totalCents: alreadySaved.totalCents,
           pointsEarned: 0,
+          fiscalSeq: alreadySaved.fiscalSeq ?? null,
+          fiscalSignatureShort: alreadySaved.fiscalSignature
+            ? alreadySaved.fiscalSignature.slice(0, 16)
+            : null,
         });
       }
 
@@ -386,16 +503,24 @@ export async function posRoutes(app: FastifyInstance) {
               });
             }
             if (scaleParsed?.kind === "price" && scaleParsed.embeddedPriceCents) {
-              if (typeof l.weightGrams === "number" && l.weightGrams > 0) {
-                const expectedEmbeddedCents = computeWeightedPriceCents(
-                  l.weightGrams,
-                  authBarcode.sellPriceCents
-                );
-                if (Math.abs(scaleParsed.embeddedPriceCents - expectedEmbeddedCents) > 1) {
-                  return reply.status(400).send({
-                    error: `Scale barcode embedded price (${scaleParsed.embeddedPriceCents}c) conflicts with weight ${l.weightGrams}g at unit price ${authBarcode.sellPriceCents}c.`,
-                  });
-                }
+              if (l.unitPriceCents !== authBarcode.sellPriceCents) {
+                return reply.status(400).send({
+                  error: `Per-kg/L unit price mismatch for ${meta.sku} (expected ${authBarcode.sellPriceCents}c, got ${l.unitPriceCents}c).`,
+                });
+              }
+              const hasExplicitWeight = typeof l.weightGrams === "number" && l.weightGrams > 0;
+              const checkWeightGrams = hasExplicitWeight ? l.weightGrams! : effectiveWeightGrams;
+              const expectedEmbeddedCents = computeWeightedPriceCents(
+                checkWeightGrams,
+                authBarcode.sellPriceCents
+              );
+              const priceToleranceCents = hasExplicitWeight
+                ? 1
+                : Math.max(1, Math.ceil(authBarcode.sellPriceCents / 2000));
+              if (Math.abs(scaleParsed.embeddedPriceCents - expectedEmbeddedCents) > priceToleranceCents) {
+                return reply.status(400).send({
+                  error: `Scale barcode embedded price (${scaleParsed.embeddedPriceCents}c) conflicts with weight ${checkWeightGrams}g at unit price ${authBarcode.sellPriceCents}c.`,
+                });
               }
               embeddedPriceCents = scaleParsed.embeddedPriceCents;
               lineGross = embeddedPriceCents;
@@ -442,19 +567,19 @@ export async function posRoutes(app: FastifyInstance) {
               error: `Measured product ${meta.sku} reversal requires weightGrams >= 1.`,
             });
           }
-          if (
-            scaleParsed?.kind === "price" &&
-            scaleParsed.embeddedPriceCents &&
-            typeof l.weightGrams === "number" &&
-            l.weightGrams > 0
-          ) {
+          if (scaleParsed?.kind === "price" && scaleParsed.embeddedPriceCents) {
+            const hasExplicitWeight = typeof l.weightGrams === "number" && l.weightGrams > 0;
+            const checkWeightGrams = hasExplicitWeight ? l.weightGrams! : effectiveWeightGrams;
             const expectedEmbeddedCents = computeWeightedPriceCents(
-              l.weightGrams,
+              checkWeightGrams,
               l.unitPriceCents
             );
-            if (Math.abs(scaleParsed.embeddedPriceCents - expectedEmbeddedCents) > 1) {
+            const priceToleranceCents = hasExplicitWeight
+              ? 1
+              : Math.max(1, Math.ceil(l.unitPriceCents / 2000));
+            if (Math.abs(scaleParsed.embeddedPriceCents - expectedEmbeddedCents) > priceToleranceCents) {
               return reply.status(400).send({
-                error: `Scale barcode embedded price (${scaleParsed.embeddedPriceCents}c) conflicts with weight ${l.weightGrams}g at unit price ${l.unitPriceCents}c.`,
+                error: `Scale barcode embedded price (${scaleParsed.embeddedPriceCents}c) conflicts with weight ${checkWeightGrams}g at unit price ${l.unitPriceCents}c.`,
               });
             }
           }
@@ -557,12 +682,7 @@ export async function posRoutes(app: FastifyInstance) {
           if (p.method === "voucher" || p.method === "store_credit") {
             if (!p.externalRef || p.externalRef.trim().length < 3) {
               return reply.status(400).send({
-                error: `Payment method "${p.method}" requires an externalRef voucher/credit code (min 3 chars).`,
-              });
-            }
-            if (!["owner", "manager"].includes(actor.role) && !payload.supervisorOverrideId) {
-              return reply.status(403).send({
-                error: `Payment method "${p.method}" requires manager/owner role or a verified supervisorOverrideId.`,
+                error: `Payment method "${p.method}" requires an externalRef stored-value card or voucher code.`,
               });
             }
           }
@@ -616,6 +736,20 @@ export async function posRoutes(app: FastifyInstance) {
       let persistedTotalCents = totalCents;
       let txRejection: { status: 400 | 403 | 404 | 409; message: string } | null = null;
       let pointsEarned = 0;
+      let fiscalInfo: {
+        fiscalSeq: number;
+        entryHash: string;
+        fiscalSignatureShort: string;
+      } | null = null;
+      let lowStockEval: LowStockEvaluationResult | null = null;
+      let committedDeltaByProduct = new Map<string, number>();
+      let committedSalesFloorId: string | null = null;
+      const issuedStoreCredits: {
+        accountId: string;
+        maskedCode: string;
+        issuedCode: string;
+        amountCents: number;
+      }[] = [];
 
       try {
         await db.transaction(async (tx) => {
@@ -625,20 +759,43 @@ export async function posRoutes(app: FastifyInstance) {
           let effectiveCustomerId: string | null =
             payload.kind === "sale" ? (payload.customerId ?? null) : null;
           let pointsToRestore = 0;
+          let revNonLoyaltyForPts = totalCents;
+          let origNonLoyaltyForPts = 0;
+          let priorNonLoyaltyForPts = 0;
+          let priorRefundIdsForPts: string[] = [];
           // Idempotent insert by client UUIDv7 primary key
           const [existingById] = await tx
             .select({
               id: sales.id,
               receiptNo: sales.receiptNo,
+              kind: sales.kind,
+              registerCode: sales.registerCode,
+              cashierUserId: sales.cashierUserId,
               totalCents: sales.totalCents,
+              fiscalSeq: fiscalJournalEntries.fiscalSeq,
+              entryHash: fiscalJournalEntries.entryHash,
+              fiscalSignature: fiscalJournalEntries.fiscalSignature,
             })
             .from(sales)
+            .leftJoin(fiscalJournalEntries, eq(fiscalJournalEntries.saleId, sales.id))
             .where(eq(sales.id, payload.id))
             .limit(1);
           if (existingById) {
+            const replayErr = validateIdempotentReplay(existingById, payload, totalCents, actor);
+            if (replayErr) {
+              txRejection = replayErr;
+              return;
+            }
             duplicate = true;
             persistedReceiptNo = existingById.receiptNo;
             persistedTotalCents = existingById.totalCents;
+            if (existingById.fiscalSeq && existingById.entryHash && existingById.fiscalSignature) {
+              fiscalInfo = {
+                fiscalSeq: existingById.fiscalSeq,
+                entryHash: existingById.entryHash,
+                fiscalSignatureShort: existingById.fiscalSignature.slice(0, 16),
+              };
+            }
             return;
           }
 
@@ -897,23 +1054,52 @@ export async function posRoutes(app: FastifyInstance) {
               return;
             }
 
-            // Enforce loyalty-points reversal tender parity so loyalty-paid sales cannot be laundered to cash or 2x refunded (BD-03)
+            // Enforce tender parity across cash, card/electronic, stored-value, and loyalty buckets (BD-03 / P0-1)
+            const isCardElectronicMethod = (method: string) =>
+              method === "card" ||
+              method === "mobile_pay" ||
+              method === "khqr" ||
+              method === "promptpay" ||
+              method === "paynow";
+
             const origPaymentRows = await tx
               .select({ method: salePayments.method, amountCents: salePayments.amountCents })
               .from(salePayments)
               .where(eq(salePayments.saleId, orig.id));
-            const origLoyaltyRedeemed = origPaymentRows
-              .filter((r) => r.method === "loyalty_points")
-              .reduce((s, r) => s + Number(r.amountCents ?? 0), 0);
+
+            let origCashPaid = 0;
+            let origCardElectronicPaid = 0;
+            let origVoucherRedeemed = 0;
+            let origStoreCreditRedeemed = 0;
+            let origLoyaltyRedeemed = 0;
+            for (const r of origPaymentRows) {
+              const amt = Number(r.amountCents ?? 0);
+              if (r.method === "cash") origCashPaid += amt;
+              else if (isCardElectronicMethod(r.method)) origCardElectronicPaid += amt;
+              else if (r.method === "voucher") origVoucherRedeemed += amt;
+              else if (r.method === "store_credit") origStoreCreditRedeemed += amt;
+              else if (r.method === "loyalty_points") origLoyaltyRedeemed += amt;
+            }
             const origNonLoyaltyPaid = origPaymentRows
               .filter((r) => r.method !== "loyalty_points")
               .reduce((s, r) => s + Number(r.amountCents ?? 0), 0);
 
-            const revLoyaltyCents = payload.payments
-              .filter((p) => p.method === "loyalty_points")
-              .reduce((s, p) => s + p.amountCents, 0);
+            let revCashCents = 0;
+            let revCardElectronicCents = 0;
+            let revVoucherCents = 0;
+            let revStoreCreditCents = 0;
+            let revLoyaltyCents = 0;
+            for (const p of payload.payments) {
+              if (p.method === "cash") revCashCents += p.amountCents;
+              else if (isCardElectronicMethod(p.method)) revCardElectronicCents += p.amountCents;
+              else if (p.method === "voucher") revVoucherCents += p.amountCents;
+              else if (p.method === "store_credit") revStoreCreditCents += p.amountCents;
+              else if (p.method === "loyalty_points") revLoyaltyCents += p.amountCents;
+            }
             const revNonLoyaltyCents = totalCents - revLoyaltyCents;
 
+            let priorCashRefunded = 0;
+            let priorCardElectronicRefunded = 0;
             let priorLoyaltyRefunded = 0;
             let priorNonLoyaltyRefunded = 0;
             if (priorRefundIds.length > 0) {
@@ -922,37 +1108,115 @@ export async function posRoutes(app: FastifyInstance) {
                 .from(salePayments)
                 .where(inArray(salePayments.saleId, priorRefundIds));
               for (const pr of priorPayRows) {
+                const amt = Number(pr.amountCents ?? 0);
                 if (pr.method === "loyalty_points") {
-                  priorLoyaltyRefunded += Number(pr.amountCents ?? 0);
+                  priorLoyaltyRefunded += amt;
                 } else {
-                  priorNonLoyaltyRefunded += Number(pr.amountCents ?? 0);
+                  priorNonLoyaltyRefunded += amt;
+                  if (pr.method === "cash") priorCashRefunded += amt;
+                  else if (isCardElectronicMethod(pr.method)) priorCardElectronicRefunded += amt;
                 }
               }
             }
 
-            const remainingLoyaltyRefundable = Math.max(0, origLoyaltyRedeemed - priorLoyaltyRefunded);
-            const remainingNonLoyaltyRefundable = Math.max(
-              0,
-              origNonLoyaltyPaid - priorNonLoyaltyRefunded
-            );
+            if (payload.kind === "void") {
+              if (revVoucherCents !== origVoucherRedeemed) {
+                txRejection = {
+                  status: 400,
+                  message: `Void voucher reversal (${revVoucherCents}c) must match original voucher tender (${origVoucherRedeemed}c).`,
+                };
+                return;
+              }
+              if (revStoreCreditCents !== origStoreCreditRedeemed) {
+                txRejection = {
+                  status: 400,
+                  message: `Void store-credit reversal (${revStoreCreditCents}c) must match original store-credit tender (${origStoreCreditRedeemed}c).`,
+                };
+                return;
+              }
+              if (revCashCents > origCashPaid) {
+                txRejection = {
+                  status: 400,
+                  message: `Void cash reversal (${revCashCents}c) exceeds original cash paid (${origCashPaid}c).`,
+                };
+                return;
+              }
+              if (revCardElectronicCents > origCardElectronicPaid) {
+                txRejection = {
+                  status: 400,
+                  message: `Void card/electronic reversal (${revCardElectronicCents}c) exceeds original card/electronic paid (${origCardElectronicPaid}c).`,
+                };
+                return;
+              }
+              if (revLoyaltyCents > origLoyaltyRedeemed) {
+                txRejection = {
+                  status: 400,
+                  message: `Loyalty points reversal (${revLoyaltyCents}c) exceeds original loyalty tender (${origLoyaltyRedeemed}c).`,
+                };
+                return;
+              }
+            } else {
+              // Refund tender parity
+              if (revVoucherCents > 0) {
+                txRejection = {
+                  status: 400,
+                  message:
+                    'Refunds cannot use method="voucher"; refund stored-value amounts via method="store_credit".',
+                };
+                return;
+              }
 
-            if (revLoyaltyCents > remainingLoyaltyRefundable) {
-              txRejection = {
-                status: 400,
-                message: `Loyalty points reversal (${revLoyaltyCents}c) exceeds remaining refundable loyalty tender (${remainingLoyaltyRefundable}c).`,
-              };
-              return;
+              const remainingCashRefundable = Math.max(0, origCashPaid - priorCashRefunded);
+              const remainingCardElectronicRefundable = Math.max(
+                0,
+                origCardElectronicPaid - priorCardElectronicRefunded
+              );
+              const remainingLoyaltyRefundable = Math.max(
+                0,
+                origLoyaltyRedeemed - priorLoyaltyRefunded
+              );
+              const remainingNonLoyaltyRefundable = Math.max(
+                0,
+                origNonLoyaltyPaid - priorNonLoyaltyRefunded
+              );
+
+              if (revCashCents > remainingCashRefundable) {
+                txRejection = {
+                  status: 400,
+                  message: `Cash refund (${revCashCents}c) exceeds remaining refundable cash paid (${remainingCashRefundable}c).`,
+                };
+                return;
+              }
+              if (revCardElectronicCents > remainingCardElectronicRefundable) {
+                txRejection = {
+                  status: 400,
+                  message: `Card/electronic refund (${revCardElectronicCents}c) exceeds remaining refundable card/electronic paid (${remainingCardElectronicRefundable}c).`,
+                };
+                return;
+              }
+              if (revLoyaltyCents > remainingLoyaltyRefundable) {
+                txRejection = {
+                  status: 400,
+                  message: `Loyalty points reversal (${revLoyaltyCents}c) exceeds remaining refundable loyalty tender (${remainingLoyaltyRefundable}c).`,
+                };
+                return;
+              }
+              if (revNonLoyaltyCents > remainingNonLoyaltyRefundable) {
+                txRejection = {
+                  status: 400,
+                  message: `Non-loyalty refund (${revNonLoyaltyCents}c) exceeds remaining non-loyalty paid amount (${remainingNonLoyaltyRefundable}c); loyalty-paid amounts must be refunded via method="loyalty_points".`,
+                };
+                return;
+              }
             }
-            if (revNonLoyaltyCents > remainingNonLoyaltyRefundable) {
-              txRejection = {
-                status: 400,
-                message: `Non-loyalty refund (${revNonLoyaltyCents}c) exceeds remaining non-loyalty paid amount (${remainingNonLoyaltyRefundable}c); loyalty-paid amounts must be refunded via method="loyalty_points".`,
-              };
-              return;
-            }
+
             if (effectiveCustomerId && revLoyaltyCents > 0) {
               pointsToRestore = revLoyaltyCents;
             }
+            revNonLoyaltyForPts = revNonLoyaltyCents;
+            origNonLoyaltyForPts = origNonLoyaltyPaid;
+            priorNonLoyaltyForPts = priorNonLoyaltyRefunded;
+            priorRefundIdsForPts = priorRefundIds;
 
             totalCostCents = normalizedLines.reduce((s, l) => s + l.lineCostCents, 0);
           }
@@ -1150,6 +1414,17 @@ export async function posRoutes(app: FastifyInstance) {
             }
           }
 
+          // Lock customer row once BEFORE inventory_batches depletion to preserve uniform lock ordering (no 40P01)
+          let lockedCust: typeof customers.$inferSelect | null = null;
+          if (effectiveCustomerId) {
+            const [custRow] = await tx
+              .select()
+              .from(customers)
+              .where(eq(customers.id, effectiveCustomerId))
+              .for("update");
+            lockedCust = custRow ?? null;
+          }
+
           // Validate loyalty_points tender leg requires customerId & sufficient balance (1 pt = 1 cent)
           const loyaltyRedeemCents =
             payload.kind === "sale"
@@ -1165,15 +1440,10 @@ export async function posRoutes(app: FastifyInstance) {
               };
               return;
             }
-            const [checkCust] = await tx
-              .select({ pointsBalance: customers.pointsBalance })
-              .from(customers)
-              .where(eq(customers.id, payload.customerId))
-              .for("update");
-            if (!checkCust || checkCust.pointsBalance < loyaltyRedeemCents) {
+            if (!lockedCust || lockedCust.pointsBalance < loyaltyRedeemCents) {
               txRejection = {
                 status: 400,
-                message: `Insufficient loyalty points balance (available: ${checkCust?.pointsBalance ?? 0} pts, requested: ${loyaltyRedeemCents} pts).`,
+                message: `Insufficient loyalty points balance (available: ${lockedCust?.pointsBalance ?? 0} pts, requested: ${loyaltyRedeemCents} pts).`,
               };
               return;
             }
@@ -1208,7 +1478,11 @@ export async function posRoutes(app: FastifyInstance) {
               };
               return;
             }
-            if (ov.actionType === "no_sale_drawer" || ov.actionType === "cash_drop") {
+            if (
+              ov.actionType === "no_sale_drawer" ||
+              ov.actionType === "cash_drop" ||
+              ov.actionType === "stored_value_issue"
+            ) {
               txRejection = {
                 status: 400,
                 message: `A ${ov.actionType} supervisor override cannot be attached to a sale receipt.`,
@@ -1257,16 +1531,100 @@ export async function posRoutes(app: FastifyInstance) {
 
           if (inserted.length === 0) {
             const [raceExisting] = await tx
-              .select({ receiptNo: sales.receiptNo, totalCents: sales.totalCents })
+              .select({
+                id: sales.id,
+                receiptNo: sales.receiptNo,
+                kind: sales.kind,
+                registerCode: sales.registerCode,
+                cashierUserId: sales.cashierUserId,
+                totalCents: sales.totalCents,
+                fiscalSeq: fiscalJournalEntries.fiscalSeq,
+                entryHash: fiscalJournalEntries.entryHash,
+                fiscalSignature: fiscalJournalEntries.fiscalSignature,
+              })
               .from(sales)
+              .leftJoin(fiscalJournalEntries, eq(fiscalJournalEntries.saleId, sales.id))
               .where(eq(sales.id, payload.id))
               .limit(1);
-            duplicate = true;
             if (raceExisting) {
+              const replayErr = validateIdempotentReplay(raceExisting, payload, totalCents, actor);
+              if (replayErr) {
+                txRejection = replayErr;
+                return;
+              }
+              duplicate = true;
               persistedReceiptNo = raceExisting.receiptNo;
               persistedTotalCents = raceExisting.totalCents;
+              if (raceExisting.fiscalSeq && raceExisting.entryHash && raceExisting.fiscalSignature) {
+                fiscalInfo = {
+                  fiscalSeq: raceExisting.fiscalSeq,
+                  entryHash: raceExisting.entryHash,
+                  fiscalSignatureShort: raceExisting.fiscalSignature.slice(0, 16),
+                };
+              }
+            } else {
+              duplicate = true;
             }
             return;
+          }
+
+          const maskedRefByPaymentId = new Map<string, string>();
+          if (payload.kind === "sale") {
+            const storedValuePayments = payload.payments
+              .filter((p) => p.method === "voucher" || p.method === "store_credit")
+              .sort((a, b) => {
+                const codeCmp = normalizeStoredValueCode(a.externalRef ?? "").localeCompare(
+                  normalizeStoredValueCode(b.externalRef ?? "")
+                );
+                return codeCmp !== 0 ? codeCmp : a.id.localeCompare(b.id);
+              });
+            for (const p of storedValuePayments) {
+              const redeemRes = await redeemStoredValueTx(tx, {
+                code: p.externalRef ?? "",
+                amountCents: p.amountCents,
+                expectedCurrencyCode: storeSettingsRow.primaryCurrency ?? "USD",
+                saleId: payload.id,
+                actorName: actor.fullName,
+                actorUserId: actor.id,
+              });
+              if (!redeemRes.ok) {
+                throw new PosTxRollbackError(redeemRes.status, redeemRes.message);
+              }
+              maskedRefByPaymentId.set(p.id, redeemRes.maskedCode);
+            }
+          } else if (payload.kind === "void" && payload.originalSaleId) {
+            const svReversal = await reverseStoredValueForVoidTx(
+              tx,
+              payload.originalSaleId,
+              payload.id,
+              actor.fullName,
+              actor.id
+            );
+            const expectedSvReversalCents = payload.payments
+              .filter((p) => p.method === "voucher" || p.method === "store_credit")
+              .reduce((s, p) => s + p.amountCents, 0);
+            if (svReversal.reversedTotalCents !== expectedSvReversalCents) {
+              throw new PosTxRollbackError(
+                409,
+                `Stored-value void reversal (${svReversal.reversedTotalCents}c) does not match declared stored-value reversal tender (${expectedSvReversalCents}c).`
+              );
+            }
+          } else if (payload.kind === "refund") {
+            for (const p of payload.payments) {
+              if (p.method === "store_credit" && p.amountCents > 0) {
+                const issued = await issueStoreCreditRefundTx(tx, {
+                  amountCents: p.amountCents,
+                  saleId: payload.id,
+                  customerId: effectiveCustomerId,
+                  currencyCode: p.currencyCode ?? storeSettingsRow.primaryCurrency ?? "USD",
+                  actorName: actor.fullName,
+                  actorUserId: actor.id,
+                  note: `Store credit refund for receipt ${payload.receiptNo}`,
+                });
+                issuedStoreCredits.push(issued);
+                maskedRefByPaymentId.set(p.id, issued.maskedCode);
+              }
+            }
           }
 
           if (lockedCouponId) {
@@ -1312,19 +1670,29 @@ export async function posRoutes(app: FastifyInstance) {
           );
 
           await tx.insert(salePayments).values(
-            payload.payments.map((p) => ({
-              id: p.id,
-              saleId: payload.id,
-              method: p.method,
-              amountCents: p.amountCents,
-              tenderedCents: p.tenderedCents ?? p.amountCents,
-              changeCents: p.changeCents ?? 0,
-              externalRef: p.externalRef ?? null,
-              paymentIntentId: payload.kind === "sale" ? (p.paymentIntentId ?? null) : null,
-              currencyCode: p.currencyCode ?? storeSettingsRow.primaryCurrency ?? "USD",
-              foreignAmount: p.foreignAmount ?? null,
-              fxRateUsed: p.fxRateUsed ?? null,
-            }))
+            payload.payments.map((p) => {
+              let safeExternalRef = maskedRefByPaymentId.get(p.id) ?? p.externalRef ?? null;
+              if (
+                (p.method === "voucher" || p.method === "store_credit") &&
+                safeExternalRef &&
+                !safeExternalRef.startsWith("****-")
+              ) {
+                safeExternalRef = maskStoredValueCode(normalizeStoredValueCode(safeExternalRef));
+              }
+              return {
+                id: p.id,
+                saleId: payload.id,
+                method: p.method,
+                amountCents: p.amountCents,
+                tenderedCents: p.tenderedCents ?? p.amountCents,
+                changeCents: p.changeCents ?? 0,
+                externalRef: safeExternalRef,
+                paymentIntentId: payload.kind === "sale" ? (p.paymentIntentId ?? null) : null,
+                currencyCode: p.currencyCode ?? storeSettingsRow.primaryCurrency ?? "USD",
+                foreignAmount: p.foreignAmount ?? null,
+                fxRateUsed: p.fxRateUsed ?? null,
+              };
+            })
           );
 
           if (payload.kind === "sale" && referencedIntentIds.length > 0) {
@@ -1360,12 +1728,14 @@ export async function posRoutes(app: FastifyInstance) {
             });
           }
 
-          // Append immutable inventory ledger rows + locked FEFO batch depletion/restoration
+          // Append immutable inventory ledger rows + locked FEFO batch depletion/restoration + SALES_FLOOR location sync
           // Sort lines by productId for deterministic row-lock ordering across concurrent checkouts
+          const salesFloorId = await getDefaultSellingLocationIdTx(tx);
           const orderedLines = [...normalizedLines].sort((a, b) =>
             a.productId.localeCompare(b.productId)
           );
           const movementRows: (typeof stockMovements.$inferInsert)[] = [];
+          const locationDeltaByProduct = new Map<string, number>();
 
           // For voids/refunds, compute restorable batch capacity from the original sale's FEFO movements (H-10)
           const restorableBatchesByProduct = new Map<
@@ -1451,13 +1821,17 @@ export async function posRoutes(app: FastifyInstance) {
 
           for (const l of orderedLines) {
             const baseUnits = l.baseUnitsSold;
+            let quarantinedUnits = 0;
             if (sign === -1) {
-              const fefoRes = await depleteFefoBatchesTx(tx, l.productId, baseUnits);
+              const fefoRes = await depleteFefoBatchesTx(tx, l.productId, baseUnits, {
+                locationId: salesFloorId,
+              });
               for (const alloc of fefoRes.allocations) {
                 movementRows.push({
                   id: generateUuidV7(),
                   productId: l.productId,
                   batchId: alloc.batchId,
+                  locationId: salesFloorId,
                   qtyDelta: -alloc.qty,
                   unitCostCents: l.unitCostCents,
                   reason: payload.kind,
@@ -1484,6 +1858,7 @@ export async function posRoutes(app: FastifyInstance) {
                   id: generateUuidV7(),
                   productId: l.productId,
                   batchId: null,
+                  locationId: salesFloorId,
                   qtyDelta: -fefoRes.unbatchedRemainder,
                   unitCostCents: l.unitCostCents,
                   reason: payload.kind,
@@ -1527,6 +1902,7 @@ export async function posRoutes(app: FastifyInstance) {
                     }
                     slot.remainingRestore -= restoreQty;
                     remainingToRestore -= restoreQty;
+                    quarantinedUnits += restoreQty;
 
                     // Record physical return and immediate expired-batch quarantine spoilage so sellable stock stays unaffected
                     movementRows.push(
@@ -1534,6 +1910,7 @@ export async function posRoutes(app: FastifyInstance) {
                         id: generateUuidV7(),
                         productId: l.productId,
                         batchId: batch.id,
+                        locationId: salesFloorId,
                         qtyDelta: restoreQty,
                         unitCostCents: l.unitCostCents,
                         reason: payload.kind,
@@ -1545,6 +1922,7 @@ export async function posRoutes(app: FastifyInstance) {
                         id: generateUuidV7(),
                         productId: l.productId,
                         batchId: batch.id,
+                        locationId: salesFloorId,
                         qtyDelta: -restoreQty,
                         unitCostCents: l.unitCostCents,
                         reason: "spoilage",
@@ -1584,6 +1962,7 @@ export async function posRoutes(app: FastifyInstance) {
                     id: generateUuidV7(),
                     productId: l.productId,
                     batchId: batch.id,
+                    locationId: salesFloorId,
                     qtyDelta: restoreQty,
                     unitCostCents: l.unitCostCents,
                     reason: payload.kind,
@@ -1599,6 +1978,7 @@ export async function posRoutes(app: FastifyInstance) {
                   id: generateUuidV7(),
                   productId: l.productId,
                   batchId: null,
+                  locationId: salesFloorId,
                   qtyDelta: remainingToRestore,
                   unitCostCents: l.unitCostCents,
                   reason: payload.kind,
@@ -1608,78 +1988,169 @@ export async function posRoutes(app: FastifyInstance) {
                 });
               }
             }
+
+            const locDelta = sign === -1 ? -baseUnits : baseUnits - quarantinedUnits;
+            locationDeltaByProduct.set(
+              l.productId,
+              (locationDeltaByProduct.get(l.productId) ?? 0) + locDelta
+            );
           }
 
           if (movementRows.length > 0) {
             await tx.insert(stockMovements).values(movementRows);
           }
 
-          // Customer loyalty points accrual (1 pt / $1) or refund/void clawback + redeemed-points restoration
-          if (effectiveCustomerId) {
-            const [lockedCust] = await tx
-              .select()
-              .from(customers)
-              .where(eq(customers.id, effectiveCustomerId))
-              .for("update");
-            if (lockedCust) {
-              const pts = Math.floor(totalCents / 100);
-              if (payload.kind === "sale") {
-                pointsEarned = pts;
-                await tx
-                  .update(customers)
-                  .set({
-                    pointsBalance: Math.max(0, lockedCust.pointsBalance - loyaltyRedeemCents + pts),
-                    lifetimeSpendCents: lockedCust.lifetimeSpendCents + totalCents,
-                    visits60d: lockedCust.visits60d + 1,
-                    lastVisitAt: new Date(payload.soldAt),
+          for (const productId of Array.from(locationDeltaByProduct.keys()).sort()) {
+            const qtyDelta = locationDeltaByProduct.get(productId) ?? 0;
+            if (qtyDelta === 0) continue;
+            await adjustLocationStockTx(tx, {
+              locationId: salesFloorId,
+              productId,
+              qtyDelta,
+              clampAtZero: true,
+            });
+          }
+
+          const touchedLowStockIds = Array.from(locationDeltaByProduct.keys()).sort();
+          if (touchedLowStockIds.length > 0) {
+            lowStockEval = await evaluateLowStockAlertsForProductsTx(
+              tx,
+              touchedLowStockIds,
+              "pos_sale",
+              payload.receiptNo
+            );
+            committedDeltaByProduct = new Map(locationDeltaByProduct);
+            committedSalesFloorId = salesFloorId;
+          }
+
+          // Customer loyalty points accrual (1 pt / $1 non-loyalty spend) or refund/void clawback + redeemed-points restoration
+          if (lockedCust) {
+            if (payload.kind === "sale") {
+              const eligibleSpendCents = Math.max(0, totalCents - loyaltyRedeemCents);
+              const pts = Math.max(0, Math.floor(eligibleSpendCents / 100));
+              pointsEarned = pts;
+              await tx
+                .update(customers)
+                .set({
+                  pointsBalance: Math.max(0, lockedCust.pointsBalance - loyaltyRedeemCents + pts),
+                  lifetimeSpendCents: lockedCust.lifetimeSpendCents + totalCents,
+                  visits60d: lockedCust.visits60d + 1,
+                  lastVisitAt: new Date(payload.soldAt),
+                })
+                .where(eq(customers.id, lockedCust.id));
+              if (loyaltyRedeemCents > 0) {
+                await tx.insert(loyaltyLedger).values({
+                  customerId: lockedCust.id,
+                  saleId: payload.id,
+                  pointsDelta: -loyaltyRedeemCents,
+                  reason: "redeem",
+                });
+              }
+              if (pts > 0) {
+                await tx.insert(loyaltyLedger).values({
+                  customerId: lockedCust.id,
+                  saleId: payload.id,
+                  pointsDelta: pts,
+                  reason: "earn",
+                });
+              }
+            } else {
+              let rawClawback = Math.max(0, Math.floor(revNonLoyaltyForPts / 100));
+              if (payload.originalSaleId) {
+                const [origEarnAgg] = await tx
+                  .select({
+                    earned: sql<number>`coalesce(sum(${loyaltyLedger.pointsDelta}), 0)::int`,
                   })
-                  .where(eq(customers.id, lockedCust.id));
-                if (loyaltyRedeemCents > 0) {
-                  await tx.insert(loyaltyLedger).values({
-                    customerId: lockedCust.id,
-                    saleId: payload.id,
-                    pointsDelta: -loyaltyRedeemCents,
-                    reason: "redeem",
-                  });
+                  .from(loyaltyLedger)
+                  .where(
+                    and(
+                      eq(loyaltyLedger.saleId, payload.originalSaleId),
+                      eq(loyaltyLedger.customerId, lockedCust.id),
+                      eq(loyaltyLedger.reason, "earn")
+                    )
+                  );
+                const origEarnedPts = Math.max(0, Number(origEarnAgg?.earned ?? 0));
+                if (origEarnedPts > 0) {
+                  let priorClawedPts = 0;
+                  if (priorRefundIdsForPts.length > 0) {
+                    const [priorClawAgg] = await tx
+                      .select({
+                        clawed: sql<number>`coalesce(sum(abs(${loyaltyLedger.pointsDelta})), 0)::int`,
+                      })
+                      .from(loyaltyLedger)
+                      .where(
+                        and(
+                          inArray(loyaltyLedger.saleId, priorRefundIdsForPts),
+                          eq(loyaltyLedger.customerId, lockedCust.id),
+                          eq(loyaltyLedger.reason, "refund_clawback")
+                        )
+                      );
+                    priorClawedPts = Math.max(0, Number(priorClawAgg?.clawed ?? 0));
+                  }
+                  const remainingClawbackable = Math.max(0, origEarnedPts - priorClawedPts);
+                  if (payload.kind === "void") {
+                    rawClawback = remainingClawbackable;
+                  } else {
+                    const cumRefundedNonLoyalty = priorNonLoyaltyForPts + revNonLoyaltyForPts;
+                    const keptSpendCents = Math.max(0, origNonLoyaltyForPts - cumRefundedNonLoyalty);
+                    const keptPts = Math.floor(keptSpendCents / 100);
+                    rawClawback = Math.max(
+                      0,
+                      Math.min(remainingClawbackable, origEarnedPts - keptPts - priorClawedPts)
+                    );
+                  }
                 }
-                if (pts > 0) {
-                  await tx.insert(loyaltyLedger).values({
-                    customerId: lockedCust.id,
-                    saleId: payload.id,
-                    pointsDelta: pts,
-                    reason: "earn",
-                  });
-                }
-              } else {
-                pointsEarned = -pts;
-                await tx
-                  .update(customers)
-                  .set({
-                    pointsBalance: Math.max(0, lockedCust.pointsBalance - pts + pointsToRestore),
-                    lifetimeSpendCents: Math.max(0, lockedCust.lifetimeSpendCents - totalCents),
-                  })
-                  .where(eq(customers.id, lockedCust.id));
-                if (pts > 0) {
-                  await tx.insert(loyaltyLedger).values({
-                    customerId: lockedCust.id,
-                    saleId: payload.id,
-                    pointsDelta: -pts,
-                    reason: "refund_clawback",
-                  });
-                }
-                if (pointsToRestore > 0) {
-                  await tx.insert(loyaltyLedger).values({
-                    customerId: lockedCust.id,
-                    saleId: payload.id,
-                    pointsDelta: pointsToRestore,
-                    reason: "refund_restore",
-                  });
-                }
+              }
+              const availableAfterRestore = Math.max(0, lockedCust.pointsBalance + pointsToRestore);
+              const actualClawback = Math.min(rawClawback, availableAfterRestore);
+              pointsEarned = -actualClawback;
+              await tx
+                .update(customers)
+                .set({
+                  pointsBalance: availableAfterRestore - actualClawback,
+                  lifetimeSpendCents: Math.max(0, lockedCust.lifetimeSpendCents - totalCents),
+                })
+                .where(eq(customers.id, lockedCust.id));
+              if (actualClawback > 0) {
+                await tx.insert(loyaltyLedger).values({
+                  customerId: lockedCust.id,
+                  saleId: payload.id,
+                  pointsDelta: -actualClawback,
+                  reason: "refund_clawback",
+                });
+              }
+              if (pointsToRestore > 0) {
+                await tx.insert(loyaltyLedger).values({
+                  customerId: lockedCust.id,
+                  saleId: payload.id,
+                  pointsDelta: pointsToRestore,
+                  reason: "refund_restore",
+                });
               }
             }
           }
+
+          fiscalInfo = await appendFiscalJournalEntryTx(
+            tx,
+            {
+              id: payload.id,
+              registerCode: payload.registerCode,
+              receiptNo: payload.receiptNo,
+              kind: payload.kind,
+              originalSaleId: payload.originalSaleId ?? null,
+              subtotalCents,
+              discountCents,
+              taxCents,
+              totalCents,
+              soldAt: new Date(payload.soldAt),
+            },
+            storeSettingsRow
+          );
         });
       } catch (err: unknown) {
+        if (err instanceof PosTxRollbackError) {
+          return reply.status(err.status).send({ error: err.message });
+        }
         if (getPgErrorCode(err) === "23505") {
           const constraint =
             (err as { constraint?: string; cause?: { constraint?: string } }).constraint ??
@@ -1701,9 +2172,36 @@ export async function posRoutes(app: FastifyInstance) {
         return reply.status(rej.status).send({ error: rej.message });
       }
 
+      const resolvedLowStockEval = lowStockEval as LowStockEvaluationResult | null;
       if (!duplicate) {
         recordPosSaleMetric(payload.kind);
+        if (resolvedLowStockEval) {
+          const occurredAt = new Date().toISOString();
+          for (const snap of resolvedLowStockEval.stockSnapshots) {
+            emitStockUpdated({
+              productId: snap.productId,
+              sku: snap.sku,
+              productName: snap.productName,
+              unitMode: snap.unitMode,
+              qtyDelta: committedDeltaByProduct.get(snap.productId) ?? 0,
+              newStockUnits: snap.currentStockUnits,
+              reorderPointUnits: snap.reorderPointUnits,
+              locationId: committedSalesFloorId,
+              locationCode: null,
+              triggerSource: "pos_sale",
+              triggerRef: payload.receiptNo,
+              timestamp: occurredAt,
+            });
+          }
+          publishLowStockEvalEvents(resolvedLowStockEval);
+        }
       }
+
+      const resolvedFiscal = fiscalInfo as {
+        fiscalSeq: number;
+        entryHash: string;
+        fiscalSignatureShort: string;
+      } | null;
 
       return reply.status(duplicate ? 200 : 201).send({
         id: payload.id,
@@ -1711,19 +2209,28 @@ export async function posRoutes(app: FastifyInstance) {
         duplicate,
         totalCents: persistedTotalCents,
         pointsEarned,
+        fiscalSeq: resolvedFiscal?.fiscalSeq ?? null,
+        fiscalSignatureShort: resolvedFiscal?.fiscalSignatureShort ?? null,
+        lowStockAlertsTriggered: resolvedLowStockEval?.lowStockAlertsTriggered ?? 0,
+        ...(issuedStoreCredits.length > 0 ? { issuedStoreCredits } : {}),
       });
     }
   );
 
-  // Recent POS receipts feed (enriched with lines, payments, and void status for POS Receipt Lookup)
+  // Recent POS receipts feed (enriched with lines, payments, fiscal signature, and void status for POS Receipt Lookup)
   app.get(
     "/api/pos/recent-sales",
     { preHandler: [requireRole(["owner", "manager", "cashier", "accountant"])] },
     async (req) => {
       const isCashier = req.authUser?.role === "cashier";
       const recent = await db
-        .select()
+        .select({
+          sale: sales,
+          fiscalSeq: fiscalJournalEntries.fiscalSeq,
+          fiscalSignature: fiscalJournalEntries.fiscalSignature,
+        })
         .from(sales)
+        .leftJoin(fiscalJournalEntries, eq(fiscalJournalEntries.saleId, sales.id))
         .where(
           isCashier
             ? or(
@@ -1736,7 +2243,7 @@ export async function posRoutes(app: FastifyInstance) {
         .limit(25);
 
       if (recent.length === 0) return { sales: [] };
-      const saleIds = recent.map((r) => r.id);
+      const saleIds = recent.map((r) => r.sale.id);
 
       const [linesRows, payRows, voidChildRows] = await Promise.all([
         db
@@ -1794,12 +2301,15 @@ export async function posRoutes(app: FastifyInstance) {
       );
 
       return {
-        sales: recent.map((s) => {
+        sales: recent.map((row) => {
+          const s = row.sale;
           const base = isCashier
             ? (({ totalCostCents: _tc, ...rest }) => rest)(s)
             : s;
           return {
             ...base,
+            fiscalSeq: row.fiscalSeq ?? null,
+            fiscalSignatureShort: row.fiscalSignature ? row.fiscalSignature.slice(0, 16) : null,
             alreadyVoided: voidedSet.has(s.id),
             lines: linesBySale.get(s.id) ?? [],
             payments: payBySale.get(s.id) ?? [],

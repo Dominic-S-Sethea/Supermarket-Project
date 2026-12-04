@@ -14,6 +14,7 @@ import {
 import { evaluateCart, type CartInputLine, type PromotionRule } from "@supermarket/shared/pricing";
 import { CheckCircle2, RefreshCw } from "lucide-react";
 import { ApiError, apiDelete, apiGet, apiPost } from "../api";
+import type { CommandPalettePosAction } from "../components/layout/CommandPalette";
 import { PosCartPanel } from "../components/PosCartPanel";
 import { PosCheckoutModal, type CheckoutTab } from "../components/PosCheckoutModal";
 import { PosFreshPluModal, type FreshPluItem } from "../components/PosFreshPluModal";
@@ -33,11 +34,14 @@ import {
   RecentReceiptsModal,
   ShiftCloseModal,
   type ActiveShiftInfo,
+  type IssuedStoreCreditReceipt,
   type RecentSaleRow,
+  type ReversalFiscalReceipt,
   type ZReportSummary,
 } from "../components/PosModals";
 import { PosScanBar } from "../components/PosScanBar";
 import { clearCfdState, publishCfdState, type CfdActiveQr } from "../lib/cfdChannel";
+import { trackUxEvent } from "../lib/uxTracker";
 import {
   appendDeadLetterSaleResult,
   classifySaleSyncError,
@@ -72,12 +76,16 @@ export function PosTerminalView({
   userRole = "owner",
   isActive = true,
   catalogRefreshTick = 0,
+  pendingPosCommand = null,
+  onConsumePendingPosCommand,
 }: {
   cashierUserId?: string;
   cashierName?: string;
   userRole?: UserRole;
   isActive?: boolean;
   catalogRefreshTick?: number;
+  pendingPosCommand?: CommandPalettePosAction | null;
+  onConsumePendingPosCommand?: () => void;
 }) {
   const canVoidOrRefund = userRole === "owner" || userRole === "manager";
   const [productsMap, setProductsMap] = useState<Map<string, BootstrapProduct>>(new Map());
@@ -156,6 +164,8 @@ export function PosTerminalView({
   const [loadingRecent, setLoadingRecent] = useState(false);
   const [busyReceiptId, setBusyReceiptId] = useState<string | null>(null);
   const [recentError, setRecentError] = useState<string | null>(null);
+  const [issuedStoreCredits, setIssuedStoreCredits] = useState<IssuedStoreCreditReceipt[]>([]);
+  const [lastReversalFiscal, setLastReversalFiscal] = useState<ReversalFiscalReceipt | null>(null);
 
   // Blind Shift Close Modal
   const [showShiftClose, setShowShiftClose] = useState(false);
@@ -192,6 +202,8 @@ export function PosTerminalView({
   const scanRef = useRef<HTMLInputElement>(null);
   const flushLockRef = useRef(false);
   const saleLockRef = useRef(false);
+  const draftSaleIdRef = useRef<string | null>(null);
+  const removedUndoAgeVerifiedRef = useRef(false);
   const customerLookupSeqRef = useRef(0);
   const undoTimerRef = useRef<number | null>(null);
   const completeQuickSaleRef = useRef<(method: "cash" | "card") => Promise<void>>(async () => {});
@@ -200,11 +212,13 @@ export function PosTerminalView({
   const simulatedOfflineRef = useRef(simulatedOffline);
   const showCheckoutModalRef = useRef(showCheckoutModal);
   const daypartPreviewRef = useRef(daypartPreview);
+  const activeShiftRef = useRef(activeShift);
 
   offlineQueueRef.current = offlineQueue;
   simulatedOfflineRef.current = simulatedOffline;
   showCheckoutModalRef.current = showCheckoutModal;
   daypartPreviewRef.current = daypartPreview;
+  activeShiftRef.current = activeShift;
 
   // Periodic clock tick so live daypart promo boundary transitions evaluate without manual clicks
   // Freeze live clock while checkout modal is open so tender entry stays stable
@@ -254,6 +268,11 @@ export function PosTerminalView({
       setLastCompletedReceiptNo(null);
     }
   }, [cart.length, ageVerified, lastCompletedReceiptNo]);
+
+  // Regenerate draft sale UUID when the basket contents, customer, coupon, or override change
+  useEffect(() => {
+    draftSaleIdRef.current = null;
+  }, [cart, attachedCustomer?.id, appliedCoupon?.code, supervisorOverrideId]);
 
   const anyModalOpen = Boolean(
     pendingAgeItem ||
@@ -488,6 +507,7 @@ export function PosTerminalView({
             hydrateFromSnapshot(cached, "indexeddb");
           }
         }
+        if (signal?.aborted) return;
         try {
           const live = await apiGet<PosBootstrapSnapshot>("/api/pos/bootstrap", signal);
           if (!signal?.aborted) {
@@ -533,6 +553,37 @@ export function PosTerminalView({
   const flushOfflineQueueRef = useRef<() => Promise<void>>(
     async () => {}
   );
+  const loadRecentSalesRef = useRef<() => Promise<void>>(
+    async () => {}
+  );
+  const executePosCommandRef = useRef<(action: CommandPalettePosAction) => void>(
+    () => {}
+  );
+
+  useEffect(() => {
+    const onPosCommand = (event: Event) => {
+      const detail = (event as CustomEvent<{ action?: CommandPalettePosAction }>).detail;
+      const action = detail?.action;
+      if (
+        action === "open-plu" ||
+        action === "open-parked" ||
+        action === "flush-offline" ||
+        action === "open-shift" ||
+        action === "recent-receipts"
+      ) {
+        event.preventDefault();
+        executePosCommandRef.current(action);
+      }
+    };
+    window.addEventListener("smos:pos-command", onPosCommand);
+    return () => window.removeEventListener("smos:pos-command", onPosCommand);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingPosCommand) return;
+    executePosCommandRef.current(pendingPosCommand);
+    onConsumePendingPosCommand?.();
+  }, [pendingPosCommand, onConsumePendingPosCommand]);
 
   // Automatically flush offline queue when browser network connectivity returns
   useEffect(() => {
@@ -817,6 +868,12 @@ export function PosTerminalView({
         setScanError(
           `Scale barcode "${clean}" decoded PLU ${scaleParsed.rawPlu5}, but no matching fresh PLU exists in catalog.`
         );
+        trackUxEvent({
+          eventType: "search_zero_results",
+          targetId: "pos-barcode-input",
+          targetLabel: "POS Barcode Scan",
+          metadata: { queryLength: clean.length, lookupType: "scale_plu" },
+        });
         scanRef.current?.focus();
         scanRef.current?.select();
         return false;
@@ -873,6 +930,12 @@ export function PosTerminalView({
     }
 
     setScanError(`Barcode or PLU "${clean}" not found in local POS catalog (${barcodesMap.size} cached).`);
+    trackUxEvent({
+      eventType: "search_zero_results",
+      targetId: "pos-barcode-input",
+      targetLabel: "POS Barcode Scan",
+      metadata: { queryLength: clean.length, lookupType: "barcode_or_plu" },
+    });
     scanRef.current?.focus();
     scanRef.current?.select();
     return false;
@@ -1030,7 +1093,12 @@ export function PosTerminalView({
     saleId: string,
     payments: QueuedPosPayment[],
     statusTag: "[OFFLINE QUEUED]" | "[SYNCED]",
-    overrideActor: string | null
+    overrideActor: string | null,
+    fiscalMeta?: {
+      fiscalSeq?: number | null;
+      fiscalSignatureShort?: string | null;
+      issuedStoreCredits?: IssuedStoreCreditReceipt[];
+    }
   ): string => {
     const hasExclusiveTax = cart.some((c) => !c.taxInclusive && c.taxRateBp > 0);
     const taxLabel = hasExclusiveTax ? "Tax (Incl./Excl.):  " : "Included Tax:       ";
@@ -1053,7 +1121,13 @@ export function PosTerminalView({
         p.foreignAmount && secondaryCurrency
           ? ` (${formatCurrency(p.foreignAmount, secondaryCurrency)} @ ${p.fxRateUsed ?? secondaryFxRate})`
           : "";
-      const refSuffix = p.externalRef ? ` [${p.externalRef}]` : "";
+      const safeExternalRef =
+        p.externalRef && (p.method === "store_credit" || p.method === "voucher")
+          ? p.externalRef.startsWith("****-")
+            ? p.externalRef
+            : `****-${p.externalRef.slice(-4).toUpperCase()}`
+          : p.externalRef;
+      const refSuffix = safeExternalRef ? ` [${safeExternalRef}]` : "";
       const chgSuffix =
         p.changeCents && p.changeCents > 0
           ? ` | Chg ${formatCurrency(p.changeCents, primaryCurrency)}`
@@ -1096,6 +1170,18 @@ export function PosTerminalView({
       evaluated.requiresAgeCheck ? "** ALCOHOL AGE VERIFIED (ID CHECKED) **" : "",
       "----------------------------------------",
       storeSettings?.receiptFooter ?? "",
+      fiscalMeta?.fiscalSeq != null || fiscalMeta?.fiscalSignatureShort
+        ? `Fiscal Seq: #${fiscalMeta?.fiscalSeq ?? "—"}  Sig: ${fiscalMeta?.fiscalSignatureShort ?? "—"}`
+        : "",
+      ...(fiscalMeta?.issuedStoreCredits && fiscalMeta.issuedStoreCredits.length > 0
+        ? [
+            "----------------------------------------",
+            "STORE CREDIT REFUND ISSUED (SAVE CODE):",
+            ...fiscalMeta.issuedStoreCredits.map(
+              (c) => `  Code: ${c.issuedCode} (${formatCurrency(c.amountCents, primaryCurrency)})`
+            ),
+          ]
+        : []),
       `Client UUIDv7: ${saleId.slice(0, 18)}...`,
     ]
       .filter(Boolean)
@@ -1122,6 +1208,12 @@ export function PosTerminalView({
         setCustomerLookupInput("");
       } else if (res.customers.length === 0) {
         setCouponFeedback(`No loyalty member matching "${q}".`);
+        trackUxEvent({
+          eventType: "search_zero_results",
+          targetId: "pos-customer-lookup",
+          targetLabel: "POS Loyalty Customer Lookup",
+          metadata: { queryLength: q.length, lookupType: "customer" },
+        });
       }
     } catch (err) {
       if (customerLookupSeqRef.current !== seq) return;
@@ -1178,7 +1270,8 @@ export function PosTerminalView({
     setSyncError(null);
 
     try {
-      const saleId = generateUuidV7();
+      const saleId = draftSaleIdRef.current ?? generateUuidV7();
+      draftSaleIdRef.current = saleId;
       const receiptNo = `REG-01-${saleId.slice(-8).toUpperCase()}`;
       const nowIso = new Date().toISOString();
 
@@ -1232,15 +1325,28 @@ export function PosTerminalView({
         setSyncMessage(`Saved offline locally (${receiptNo}). Checkout uninterrupted!`);
       } else {
         try {
-          const res = await apiPost<{ pointsEarned?: number }>("/api/pos/sales", payload);
+          const res = await apiPost<{
+            pointsEarned?: number;
+            fiscalSeq?: number | null;
+            fiscalSignatureShort?: string | null;
+            issuedStoreCredits?: IssuedStoreCreditReceipt[];
+          }>("/api/pos/sales", payload);
           setReceiptPreview(
-            buildPaperReceipt(receiptNo, saleId, payments, "[SYNCED]", supervisorOverrideBy)
+            buildPaperReceipt(receiptNo, saleId, payments, "[SYNCED]", supervisorOverrideBy, {
+              fiscalSeq: res.fiscalSeq ?? null,
+              fiscalSignatureShort: res.fiscalSignatureShort ?? null,
+              issuedStoreCredits: res.issuedStoreCredits,
+            })
           );
           const ptsNote =
             res.pointsEarned && res.pointsEarned > 0
               ? ` (+${res.pointsEarned} loyalty pts earned)`
               : "";
-          setSyncMessage(`Completed & synced ${receiptNo} directly to PostgreSQL ledger.${ptsNote}`);
+          const fiscalNote =
+            res.fiscalSeq != null ? ` · Fiscal #${res.fiscalSeq}` : "";
+          setSyncMessage(
+            `Completed & synced ${receiptNo} directly to PostgreSQL ledger.${ptsNote}${fiscalNote}`
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const kind = classifySaleSyncError(err);
@@ -1268,6 +1374,8 @@ export function PosTerminalView({
         }
       }
 
+      draftSaleIdRef.current = null;
+      removedUndoAgeVerifiedRef.current = false;
       setCart([]);
       setRemovedUndoLine(null);
       setAgeVerified(false);
@@ -1318,7 +1426,10 @@ export function PosTerminalView({
 
   const handleClearCart = () => {
     if (cart.length === 1) {
+      removedUndoAgeVerifiedRef.current = Boolean(cart[0]?.requiresAgeCheck && ageVerified);
       scheduleUndoLine(cart[0]);
+    } else {
+      removedUndoAgeVerifiedRef.current = false;
     }
     setCart([]);
     setAgeVerified(false);
@@ -1328,13 +1439,17 @@ export function PosTerminalView({
 
   const handleRemoveLine = (lineKey: string) => {
     const target = cart.find((c) => c.lineKey === lineKey);
-    if (target) scheduleUndoLine(target);
+    if (target) {
+      removedUndoAgeVerifiedRef.current = Boolean(target.requiresAgeCheck && ageVerified);
+      scheduleUndoLine(target);
+    }
     setCart((prev) => prev.filter((c) => c.lineKey !== lineKey));
   };
 
   const handleDecrementLine = (lineKey: string) => {
     const target = cart.find((c) => c.lineKey === lineKey);
     if (target && target.qtyPacks <= 1) {
+      removedUndoAgeVerifiedRef.current = Boolean(target.requiresAgeCheck && ageVerified);
       scheduleUndoLine(target);
     }
     setCart((prev) =>
@@ -1353,11 +1468,16 @@ export function PosTerminalView({
   const handleUndoRemovedLine = () => {
     if (!removedUndoLine) return;
     const restored = removedUndoLine;
+    const restoreAgeVerified = removedUndoAgeVerifiedRef.current;
+    removedUndoAgeVerifiedRef.current = false;
     if (undoTimerRef.current !== null) {
       window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = null;
     }
     setRemovedUndoLine(null);
+    if (restoreAgeVerified) {
+      setAgeVerified(true);
+    }
     setCart((prev) => {
       const idx = prev.findIndex((c) => c.lineKey === restored.lineKey);
       if (idx >= 0) {
@@ -1374,6 +1494,7 @@ export function PosTerminalView({
       window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = null;
     }
+    removedUndoAgeVerifiedRef.current = false;
     setRemovedUndoLine(null);
   };
 
@@ -1685,38 +1806,94 @@ export function PosTerminalView({
       setLoadingRecent(false);
     }
   };
+  loadRecentSalesRef.current = loadRecentSales;
 
-  const handleVoidOrRefund = async (sale: RecentSaleRow, kind: "void" | "refund") => {
+  executePosCommandRef.current = (action: CommandPalettePosAction) => {
+    switch (action) {
+      case "open-plu":
+        setFreshPluInitialProductId(null);
+        setShowFreshPluModal(true);
+        break;
+      case "open-parked":
+        setParkedError(null);
+        setShowParkedModal(true);
+        void loadParkedBaskets();
+        break;
+      case "flush-offline":
+        void flushOfflineQueueRef.current();
+        break;
+      case "open-shift":
+        if (activeShiftRef.current) {
+          setShowShiftClose(true);
+          setBlindCashInput("");
+          setZReportResult(null);
+          setShiftError(null);
+          void loadActiveShift();
+        } else {
+          setShowShiftOpen(true);
+          setShiftError(null);
+          setOpenShiftBanner(null);
+          void loadActiveShift();
+        }
+        break;
+      case "recent-receipts":
+        setShowRecentReceipts(true);
+        void loadRecentSalesRef.current();
+        break;
+    }
+  };
+
+  const handleVoidOrRefund = async (
+    sale: RecentSaleRow,
+    kind: "void" | "refund",
+    options?: { refundAsStoreCredit?: boolean }
+  ) => {
     if (busyReceiptId || sale.lines.length === 0) return;
     setBusyReceiptId(`${sale.id}-${kind}`);
     setRecentError(null);
+    setIssuedStoreCredits([]);
+    setLastReversalFiscal(null);
     try {
       const reversalId = generateUuidV7();
       const suffix = kind === "void" ? "VOID" : "RFND";
       const receiptNo = `${suffix}-${reversalId.slice(-8).toUpperCase()}`;
       const reversalPayments =
-        sale.payments.length > 0
-          ? sale.payments.map((p) => ({
-              id: generateUuidV7(),
-              method: p.method,
-              amountCents: p.amountCents,
-              tenderedCents: p.amountCents,
-              changeCents: 0,
-              currencyCode: p.currencyCode,
-              foreignAmount: p.foreignAmount ?? undefined,
-              fxRateUsed: p.fxRateUsed ?? undefined,
-            }))
-          : [
+        options?.refundAsStoreCredit && kind === "refund"
+          ? [
               {
                 id: generateUuidV7(),
-                method: "cash" as const,
+                method: "store_credit" as const,
                 amountCents: sale.totalCents,
                 tenderedCents: sale.totalCents,
                 changeCents: 0,
               },
-            ];
+            ]
+          : sale.payments.length > 0
+            ? sale.payments.map((p) => ({
+                id: generateUuidV7(),
+                method: p.method,
+                amountCents: p.amountCents,
+                tenderedCents: p.amountCents,
+                changeCents: 0,
+                currencyCode: p.currencyCode,
+                foreignAmount: p.foreignAmount ?? undefined,
+                fxRateUsed: p.fxRateUsed ?? undefined,
+              }))
+            : [
+                {
+                  id: generateUuidV7(),
+                  method: "cash" as const,
+                  amountCents: sale.totalCents,
+                  tenderedCents: sale.totalCents,
+                  changeCents: 0,
+                },
+              ];
 
-      await apiPost("/api/pos/sales", {
+      const res = await apiPost<{
+        fiscalSeq?: number | null;
+        fiscalSignatureShort?: string | null;
+        issuedStoreCredits?: IssuedStoreCreditReceipt[];
+      }>("/api/pos/sales", {
         id: reversalId,
         registerCode: sale.registerCode,
         shiftId: activeShift?.registerCode === sale.registerCode ? activeShift.id : null,
@@ -1745,8 +1922,51 @@ export function PosTerminalView({
         })),
         payments: reversalPayments,
       });
+      const credits = res.issuedStoreCredits ?? [];
+      setIssuedStoreCredits(credits);
+      if (res.fiscalSeq != null || res.fiscalSignatureShort) {
+        setLastReversalFiscal({
+          receiptNo,
+          fiscalSeq: res.fiscalSeq ?? null,
+          fiscalSignatureShort: res.fiscalSignatureShort ?? null,
+        });
+      }
+      setReceiptPreview(
+        [
+          storeSettings?.storeName ?? "FRESHLEDGER SUPERMARKET",
+          storeSettings?.receiptHeader ?? "",
+          `*** ${kind === "void" ? "RECEIPT VOID" : "CUSTOMER REFUND"} ***`,
+          `Receipt: ${receiptNo}  Reg: ${sale.registerCode}`,
+          `Original: ${sale.receiptNo}`,
+          `Date: ${new Date().toLocaleString()}`,
+          `Cashier: ${cashierName}`,
+          "----------------------------------------",
+          `REFUND TOTAL: ${formatCurrency(sale.totalCents, primaryCurrency)}`,
+          ...(credits.length > 0
+            ? [
+                "----------------------------------------",
+                "STORE CREDIT REFUND ISSUED (SAVE CODE):",
+                ...credits.map(
+                  (c) => `  Code: ${c.issuedCode} (${formatCurrency(c.amountCents, primaryCurrency)})`
+                ),
+              ]
+            : []),
+          "----------------------------------------",
+          storeSettings?.receiptFooter ?? "",
+          res.fiscalSeq != null || res.fiscalSignatureShort
+            ? `Fiscal Seq: #${res.fiscalSeq ?? "—"}  Sig: ${res.fiscalSignatureShort ?? "—"}`
+            : "",
+          `Client UUIDv7: ${reversalId.slice(0, 18)}...`,
+        ]
+          .filter(Boolean)
+          .join("\n")
+      );
+      const creditNote =
+        credits.length > 0
+          ? ` Store credit issued: ${credits.map((c) => c.issuedCode).join(", ")}.`
+          : "";
       setSyncMessage(
-        `${kind === "void" ? "Voided" : "Refunded"} receipt ${sale.receiptNo} → posted ${receiptNo} (${formatMoney(sale.totalCents)} restocked to ledger).`
+        `${kind === "void" ? "Voided" : "Refunded"} receipt ${sale.receiptNo} → posted ${receiptNo} (${formatMoney(sale.totalCents)} restocked to ledger).${creditNote}`
       );
       await loadRecentSales();
     } catch (err) {
@@ -1786,7 +2006,7 @@ export function PosTerminalView({
   };
 
   return (
-    <div>
+    <div data-pos-clarity="true" data-cursor-ignore="true">
       <PosHeaderBar
         activeShift={activeShift}
         cacheSource={cacheSource}
@@ -2032,6 +2252,7 @@ export function PosTerminalView({
           secondaryFxRate={secondaryFxRate}
           secondaryRoundingStep={secondaryRoundingStep}
           removedUndoLine={removedUndoLine}
+          hasSupervisorOverride={Boolean(supervisorOverrideId)}
           onClearCart={handleClearCart}
           onRemoveLine={handleRemoveLine}
           onDecrementLine={handleDecrementLine}
@@ -2112,8 +2333,14 @@ export function PosTerminalView({
         recentSales={recentSales}
         recentError={recentError}
         busyReceiptId={busyReceiptId}
-        onVoidOrRefund={(sale, kind) => void handleVoidOrRefund(sale, kind)}
-        onClose={() => setShowRecentReceipts(false)}
+        issuedStoreCredits={issuedStoreCredits}
+        lastReversalFiscal={lastReversalFiscal}
+        onVoidOrRefund={(sale, kind, options) => void handleVoidOrRefund(sale, kind, options)}
+        onClose={() => {
+          setShowRecentReceipts(false);
+          setIssuedStoreCredits([]);
+          setLastReversalFiscal(null);
+        }}
       />
 
       <ShiftCloseModal

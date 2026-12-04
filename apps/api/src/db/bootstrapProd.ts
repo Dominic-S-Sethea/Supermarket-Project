@@ -2,11 +2,11 @@ import { validateCredentialStrength } from "@supermarket/shared";
 import { eq } from "drizzle-orm";
 import { hashPin } from "../plugins/auth.js";
 import { getOrCreateStoreSettings } from "../services/payments.js";
-import { db, pool, taxRates, users } from "./index.js";
+import { db, inventoryLocations, pool, taxRates, users } from "./index.js";
 
 /**
  * Minimal non-destructive production bootstrap:
- * ensures baseline tax rates, Flagship store settings row, and an initial strong-PIN owner.
+ * ensures baseline tax rates, inventory locations, Flagship store settings row, and an initial strong-PIN owner.
  */
 async function bootstrapProd() {
   const ownerUsername = (process.env.BOOTSTRAP_OWNER_USERNAME ?? "").trim().toLowerCase();
@@ -31,6 +31,36 @@ async function bootstrapProd() {
       .insert(taxRates)
       .values(t)
       .onConflictDoNothing({ target: taxRates.code });
+  }
+
+  const defaultLocations = [
+    {
+      code: "SALES_FLOOR",
+      name: "Main Sales Floor",
+      locationType: "sales_floor",
+      isPosSelling: true,
+      active: true,
+    },
+    {
+      code: "BACKROOM",
+      name: "Backroom Warehouse",
+      locationType: "backroom",
+      isPosSelling: false,
+      active: true,
+    },
+    {
+      code: "QUARANTINE",
+      name: "Quarantine & Damaged Hold",
+      locationType: "quarantine",
+      isPosSelling: false,
+      active: true,
+    },
+  ];
+  for (const loc of defaultLocations) {
+    await db
+      .insert(inventoryLocations)
+      .values(loc)
+      .onConflictDoNothing({ target: inventoryLocations.code });
   }
 
   await getOrCreateStoreSettings();

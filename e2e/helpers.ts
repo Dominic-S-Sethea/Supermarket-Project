@@ -1,6 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 
-export const E2E_ORIGIN = "http://127.0.0.1:5173";
+export const E2E_ORIGIN = `http://127.0.0.1:${process.env.E2E_WEB_PORT || "5173"}`;
 
 export interface AllowedApiError {
   method?: string;
