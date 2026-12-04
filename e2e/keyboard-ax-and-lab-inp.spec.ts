@@ -355,11 +355,11 @@ test.describe("Manual-Equivalent Verification: Keyboard-Only, Chromium AX Tree &
     expect(tabpanel).toBeTruthy();
     expect(tabpanel?.name?.value).toContain("Receiving");
 
-    // D. Shift Diagnostics HourlyFootfallChart: focusing bar exposes live status readout in AX tree
+    // D. Shift Diagnostics HourlyFootfallChart: focusing keyboard scrubber exposes live status readout in AX tree
     await page.click("#nav-shift-diagnostics");
-    const firstChartBar = page.locator('svg[aria-label="Hourly footfall funnel"] g[role="button"]').first();
-    await expect(firstChartBar).toBeVisible();
-    await firstChartBar.focus();
+    const chartScrubber = page.locator('[role="slider"][aria-label="Inspect hourly footfall data points"]');
+    await expect(chartScrubber).toBeVisible();
+    await chartScrubber.focus();
     await expect(page.locator('.panel-header [role="status"]')).toBeVisible();
     const chartAx = await getAxNodes();
     const statusNode = chartAx.find((n) => n.role?.value === "status");
@@ -445,12 +445,13 @@ test.describe("Manual-Equivalent Verification: Keyboard-Only, Chromium AX Tree &
 
       // 3. Shift Diagnostics chart keyboard focus stepping
       await page.locator("#nav-shift-diagnostics").click();
-      const bars = page.locator('svg[aria-label="Hourly footfall funnel"] g[role="button"]');
-      await expect(bars.first()).toBeVisible();
-      await bars.nth(0).focus();
-      await bars.nth(2).focus();
-      await bars.nth(4).focus();
-      await expect(bars.nth(4)).toBeFocused();
+      const chartScrubber = page.locator('[role="slider"][aria-label="Inspect hourly footfall data points"]');
+      await expect(chartScrubber).toBeVisible();
+      await chartScrubber.focus();
+      await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("ArrowRight");
+      await expect(chartScrubber).toHaveAttribute("aria-valuenow", "3");
+      await expect(chartScrubber).toBeFocused();
 
       // 4. Catalog drawer open + Escape close
       await page.locator("#nav-catalog").click();

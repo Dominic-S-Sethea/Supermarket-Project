@@ -22,6 +22,7 @@ import { PageHeading } from "./PageHeading";
  * so primary cashier actions stay on 1-2 clean rows even at 1024x768.
  */
 export const PosHeaderBar = memo(function PosHeaderBar({
+  isActive = true,
   activeShift,
   cacheSource,
   bootstrapLoading,
@@ -44,6 +45,7 @@ export const PosHeaderBar = memo(function PosHeaderBar({
   onOpenShiftClose,
   onDaypartChange,
 }: {
+  isActive?: boolean;
   activeShift: ActiveShiftInfo | null;
   cacheSource: "live" | "indexeddb" | null;
   bootstrapLoading: boolean;
@@ -103,6 +105,7 @@ export const PosHeaderBar = memo(function PosHeaderBar({
       <PageHeading
         lead="Offline-First"
         accent="POS Checkout"
+        as={isActive ? "h1" : "h2"}
         compact
         badge={
           activeShift ? (

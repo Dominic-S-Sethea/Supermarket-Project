@@ -814,10 +814,11 @@ describe("Wave 2 ux-modules: AI Visual Editor (Owner-gated + Read-only overrides
 
     await waitFor(() => {
       expect(screen.getByTestId("ai-visual-editor-proposal")).toBeInTheDocument();
+      const targetEl = screen.getByTestId("owner-kpi");
+      expect(targetEl.getAttribute("data-ai-density")).toBe("compact");
+      expect(targetEl.style.getPropertyValue("--pm-ai-radius")).toBe("20px");
     });
     const target = screen.getByTestId("owner-kpi");
-    expect(target.getAttribute("data-ai-density")).toBe("compact");
-    expect(target.style.getPropertyValue("--pm-ai-radius")).toBe("20px");
 
     fireEvent.click(screen.getByRole("button", { name: "Before" }));
     expect(target.getAttribute("data-ai-density")).toBeNull();

@@ -213,6 +213,7 @@ export function OperationsView({
   const canSeeLowStock = canManage || isStockClerk || isAccountant;
   const canSeeTransfers = canManage || isStockClerk || isAccountant;
   const canSeeSuppliers = canManage || isAccountant;
+  const invoiceFileInputRef = useRef<HTMLInputElement>(null);
 
   const [subTab, setSubTab] = useState<OpsSubTab>(() => resolveOpsSubTab(userRole));
   const [apDraftFromPo, setApDraftFromPo] = useState<ApDraftFromPo | null>(null);
@@ -1286,20 +1287,29 @@ export function OperationsView({
                       </p>
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <label className="btn btn-sm" style={{ cursor: "pointer" }}>
-                        <FileUp size={13} /> {scanningInvoice ? "Scanning..." : "Upload Invoice (PNG/PDF/CSV/TXT)"}
-                        <input
-                          type="file"
-                          accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv"
-                          className="sr-only"
-                          disabled={scanningInvoice}
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = "";
-                            if (file) void handleInvoiceFileUpload(file);
-                          }}
-                        />
-                      </label>
+                      <button
+                        type="button"
+                        id="upload-invoice-btn"
+                        className="btn btn-sm"
+                        disabled={scanningInvoice}
+                        onClick={() => invoiceFileInputRef.current?.click()}
+                      >
+                        <FileUp size={13} aria-hidden="true" /> {scanningInvoice ? "Scanning..." : "Upload Invoice (PNG/PDF/CSV/TXT)"}
+                      </button>
+                      <input
+                        ref={invoiceFileInputRef}
+                        type="file"
+                        accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv"
+                        hidden
+                        aria-hidden="true"
+                        tabIndex={-1}
+                        disabled={scanningInvoice}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (file) void handleInvoiceFileUpload(file);
+                        }}
+                      />
                       <button
                         type="button"
                         id="scan-sample-invoice-btn"
@@ -1500,19 +1510,11 @@ export function OperationsView({
                         </div>
                       )}
 
-                      <label
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 8,
-                          fontSize: 13,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                        }}
-                      >
+                      <label className="pm-checkbox-row">
                         <input
                           id="grn-blind-receipt-toggle"
                           type="checkbox"
+                          className="pm-checkbox-input"
                           checked={blindReceipt}
                           onChange={(e) => setBlindReceipt(e.target.checked)}
                           disabled={busyAction !== null}

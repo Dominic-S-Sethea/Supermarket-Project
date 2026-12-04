@@ -109,6 +109,9 @@ export function LoginScreen({
 
   return (
     <div className="pm-auth-shell login-shell">
+      <a href="#login-username" className="skip-link">
+        Skip to sign-in form
+      </a>
       <div className="pm-auth-orb pm-auth-orb-one" aria-hidden="true" />
       <div className="pm-auth-orb pm-auth-orb-two" aria-hidden="true" />
 
@@ -185,7 +188,13 @@ export function LoginScreen({
               id="login-username"
               className="input"
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (error) {
+                  setError(null);
+                  setErrorField(null);
+                }
+              }}
               autoComplete="username"
               placeholder="e.g. cashier1 or owner"
               aria-invalid={Boolean(error && (errorField === "username" || errorField === "both")) || undefined}
@@ -202,7 +211,13 @@ export function LoginScreen({
               className="input mono"
               type="password"
               value={pin}
-              onChange={(e) => setPin(e.target.value)}
+              onChange={(e) => {
+                setPin(e.target.value);
+                if (error) {
+                  setError(null);
+                  setErrorField(null);
+                }
+              }}
               autoComplete="current-password"
               placeholder="4–64 character staff PIN"
               aria-invalid={Boolean(error && (errorField === "pin" || errorField === "both")) || undefined}

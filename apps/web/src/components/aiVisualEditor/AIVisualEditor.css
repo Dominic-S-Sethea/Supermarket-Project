@@ -246,6 +246,7 @@ body.pm-ai-edit-selecting :is([data-ai-component], [data-ai-component-id], [data
   right: auto;
   bottom: auto;
   max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
 }
 
 .pm-ai-edit-panel.is-collapsed {

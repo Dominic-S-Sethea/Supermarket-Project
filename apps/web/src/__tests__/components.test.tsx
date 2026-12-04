@@ -5,6 +5,8 @@ import { ModalDialog, SlideDrawer } from "../components/AccessibleDialog";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { HourlyFootfallChart } from "../components/HourlyFootfallChart";
 import { LoginScreen } from "../components/LoginScreen";
+import { PageHeading } from "../components/PageHeading";
+import { PosLoyaltyCard } from "../components/PosLoyaltyCard";
 import {
   RecentReceiptsModal,
   ShiftCloseModal,
@@ -75,7 +77,10 @@ describe("LoginScreen security & error-state behavior (C-02, M-19)", () => {
     expect(pinInput).toHaveAttribute("aria-describedby", "login-error-alert");
     expect(fetchSpy).not.toHaveBeenCalled();
 
+    // Form Error Lifecycle Rule #2: error clears immediately on input edit
     fireEvent.change(pinInput, { target: { value: "1111" } });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(pinInput).not.toHaveAttribute("aria-invalid");
     fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
 
     await waitFor(() => {
@@ -181,7 +186,7 @@ describe("ErrorBoundary & frontend error telemetry hook (H-17, L-08)", () => {
 });
 
 describe("SalesTrendChart keyboard/touch interactivity (M-02, M-17)", () => {
-  it("reveals daily sales & profit readout on keyboard focus and click", () => {
+  it("reveals daily sales & profit readout via WCAG 2.5.8 keyboard scrubber and toggles accessible data table", () => {
     render(
       <SalesTrendChart
         days={7}
@@ -192,9 +197,17 @@ describe("SalesTrendChart keyboard/touch interactivity (M-02, M-17)", () => {
       />
     );
 
-    const bar = screen.getByRole("button", { name: /2026-11-21.*185 receipts/i });
-    fireEvent.focus(bar);
+    const scrubber = screen.getByRole("slider", { name: /Inspect daily sales data points/i });
+    fireEvent.focus(scrubber);
+    expect(screen.getByText(/2026-11-20: \$4,520\.00 \(120 tx/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(scrubber, { key: "ArrowRight" });
+    expect(scrubber).toHaveAttribute("aria-valuenow", "2");
     expect(screen.getByText(/2026-11-21: \$6,895\.00 \(185 tx/i)).toBeInTheDocument();
+
+    const tableToggle = screen.getByRole("button", { name: /Show data table/i });
+    fireEvent.click(tableToggle);
+    expect(screen.getByRole("table")).toBeInTheDocument();
   });
 });
 
@@ -497,7 +510,7 @@ describe("PosScanBar & HourlyFootfallChart localized interaction state", () => {
     expect(input).toBeDisabled();
   });
 
-  it("reveals hourly funnel readout on keyboard focus", () => {
+  it("reveals hourly funnel readout on keyboard focus via WCAG 2.5.8 scrubber and toggles table", () => {
     render(
       <HourlyFootfallChart
         hourly={[
@@ -514,9 +527,12 @@ describe("PosScanBar & HourlyFootfallChart localized interaction state", () => {
         ]}
       />
     );
-    const bar = screen.getByRole("button", { name: /09:00 — 48 walk-ins, 36 receipts/i });
-    fireEvent.focus(bar);
+    const scrubber = screen.getByRole("slider", { name: /Inspect hourly footfall data points/i });
+    fireEvent.focus(scrubber);
     expect(screen.getByRole("status")).toHaveTextContent(/09:00 — 48 in → 36 paid \(75%\)/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /Show data table/i }));
+    expect(screen.getByRole("table")).toBeInTheDocument();
   });
 });
 
@@ -1340,6 +1356,74 @@ describe("Wave 2B UX Hardening & RBAC UI regressions", () => {
     expect(screen.getByText(/Blind count submitted for manager verification\./i)).toBeInTheDocument();
     expect(screen.queryByText(/Expected Cash:/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Variance:/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("Phase 2 Refinement: PageHeading h2 option & PosLoyaltyCard IME/progressive disclosure", () => {
+  it("supports rendering h2 in PageHeading to prevent duplicate hidden h1s", () => {
+    const { container } = render(
+      <PageHeading lead="Hidden" accent="POS Header" as="h2" />
+    );
+    expect(container.querySelector("h1")).toBeNull();
+    expect(container.querySelector("h2")).toHaveTextContent(/Hidden POS Header/i);
+  });
+
+  it("collapses empty loyalty controls into 1-tap toggles and blocks Safari IME keyCode 229 Enter submits", () => {
+    const onLookup = vi.fn();
+    const onApply = vi.fn();
+    function LoyaltyHarness() {
+      const [memberQuery, setMemberQuery] = useState("");
+      const [couponCode, setCouponCode] = useState("");
+      return (
+        <PosLoyaltyCard
+          attachedCustomer={null}
+          customerLookupInput={memberQuery}
+          customerResults={[]}
+          appliedCoupon={null}
+          couponEligibleNow={false}
+          couponInput={couponCode}
+          couponFeedback={null}
+          validatingCoupon={false}
+          simulatedOffline={false}
+          onCustomerLookupInputChange={setMemberQuery}
+          onLookupCustomer={onLookup}
+          onSelectCustomer={vi.fn()}
+          onDetachCustomer={vi.fn()}
+          onCouponInputChange={setCouponCode}
+          onApplyCoupon={onApply}
+          onRemoveCoupon={vi.fn()}
+        />
+      );
+    }
+
+    render(<LoyaltyHarness />);
+    expect(screen.queryByLabelText(/Loyalty customer phone or name/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /\+ Member/i }));
+
+    const memberInput = screen.getByLabelText(/Loyalty customer phone or name/i);
+    fireEvent.change(memberInput, { target: { value: "Sok" } });
+    fireEvent.keyDown(memberInput, { key: "Enter", keyCode: 229 });
+    expect(onLookup).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(memberInput, { key: "Enter", keyCode: 13 });
+    expect(onLookup).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /\+ Coupon/i }));
+    const couponInput = screen.getByLabelText(/Loyalty coupon code/i);
+    fireEvent.change(couponInput, { target: { value: "SAVE5" } });
+    fireEvent.keyDown(couponInput, { key: "Enter", keyCode: 229 });
+    expect(onApply).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(couponInput, { key: "Enter", keyCode: 13 });
+    expect(onApply).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close member lookup" }));
+    expect(screen.queryByLabelText(/Loyalty customer phone or name/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /\+ Member/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close coupon entry" }));
+    expect(screen.queryByLabelText(/Loyalty coupon code/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /\+ Coupon/i })).toBeInTheDocument();
   });
 });
 

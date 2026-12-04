@@ -281,6 +281,19 @@ function AccessibleDialogSurface({
       unregisterOverlayLock(dialogId);
       if (previouslyFocused && typeof previouslyFocused.focus === "function" && previouslyFocused.isConnected) {
         previouslyFocused.focus();
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => {
+            if (
+              overlayEntries.length === 0 &&
+              previouslyFocused.isConnected &&
+              (!document.activeElement ||
+                document.activeElement === document.body ||
+                document.activeElement === document.documentElement)
+            ) {
+              previouslyFocused.focus();
+            }
+          });
+        }
       }
     };
   }, [open]);

@@ -286,13 +286,6 @@ export function PosTerminalView({
       showSupervisorModal
   );
 
-  // Re-focus barcode scanner input when POS tab becomes active and no modal is open
-  useEffect(() => {
-    if (isActive && !anyModalOpen) {
-      scanRef.current?.focus();
-    }
-  }, [isActive, anyModalOpen]);
-
   const loadParkedBaskets = useCallback(async (signal?: AbortSignal) => {
     const localRows: LocalOrServerParkedBasket[] = loadLocalParkedBaskets().map((b) => ({
       ...b,
@@ -2008,6 +2001,7 @@ export function PosTerminalView({
   return (
     <div data-pos-clarity="true" data-cursor-ignore="true">
       <PosHeaderBar
+        isActive={isActive}
         activeShift={activeShift}
         cacheSource={cacheSource}
         bootstrapLoading={bootstrapLoading}

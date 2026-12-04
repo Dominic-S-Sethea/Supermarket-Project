@@ -11,6 +11,7 @@ export function PageHeading({
   subtitle,
   compact = false,
   icon,
+  as: HeadingTag = "h1",
 }: {
   lead: string;
   accent: string;
@@ -18,14 +19,15 @@ export function PageHeading({
   subtitle?: ReactNode;
   compact?: boolean;
   icon?: ReactNode;
+  as?: "h1" | "h2";
 }) {
   return (
     <div className={`editorial-heading-block ${compact ? "compact" : ""}`}>
       <div className="editorial-heading-row">
         {icon}
-        <h1 className="editorial-heading">
+        <HeadingTag className="editorial-heading">
           {lead} <span className="heading-accent">{accent}</span>
-        </h1>
+        </HeadingTag>
         {badge}
       </div>
       <div className="heading-rule" aria-hidden="true" />

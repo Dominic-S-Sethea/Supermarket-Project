@@ -433,6 +433,32 @@ describe("WP-5 Checkout, QR resilience, A11y & lifecycle controls", () => {
         />
       </div>
     );
+    expect(document.activeElement).toBe(outsideBtn);
+
+    rerender(
+      <div>
+        <button type="button">Outside Focus</button>
+        <PosScanBar
+          inputRef={inputRef}
+          isActive={false}
+          disabled={false}
+          modalOpen={false}
+          onScan={() => true}
+        />
+      </div>
+    );
+    rerender(
+      <div>
+        <button type="button">Outside Focus</button>
+        <PosScanBar
+          inputRef={inputRef}
+          isActive={true}
+          disabled={false}
+          modalOpen={false}
+          onScan={() => true}
+        />
+      </div>
+    );
     expect(document.activeElement).toBe(screen.getByPlaceholderText(/Scan barcode or enter PLU/i));
 
     render(<PosTerminalView isActive={true} />);

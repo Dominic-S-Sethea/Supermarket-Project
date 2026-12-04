@@ -368,11 +368,18 @@ function AuthenticatedShell({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [themePopoverOpen, setThemePopoverOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [hasVisitedPos, setHasVisitedPos] = useState(() => activeTab === "pos");
   const [pendingPosCommand, setPendingPosCommand] =
     useState<CommandPalettePosAction | null>(null);
   const clearPendingPosCommand = useCallback(() => {
     setPendingPosCommand(null);
   }, []);
+
+  useEffect(() => {
+    if (activeTab === "pos") {
+      setHasVisitedPos(true);
+    }
+  }, [activeTab]);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     readInitialSidebarCollapsed,
@@ -407,10 +414,14 @@ function AuthenticatedShell({
       setIsMobileViewport(mq.matches);
       if (!mq.matches) setMobileNavOpen(false);
     };
+    const onChange = () => {
+      setIsMobileViewport(mq.matches);
+      setMobileNavOpen(false);
+    };
     sync();
     if (typeof mq.addEventListener === "function") {
-      mq.addEventListener("change", sync);
-      return () => mq.removeEventListener("change", sync);
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
     }
     return undefined;
   }, [setMobileNavOpen]);
@@ -703,6 +714,9 @@ function AuthenticatedShell({
       className={`pm-app-shell app-shell ${canUseAi && copilotOpen ? "copilot-docked" : ""}`}
       style={{ "--pm-sidebar-width": `${effectiveSidebarWidth}px` } as CSSProperties}
     >
+      <a href="#pm-main-content" className="skip-link">
+        Skip to main content
+      </a>
       {ambientOrbs && activeTab !== "pos" ? (
         <div className="pm-liquid-ambient-orbs" aria-hidden="true">
           <span className="pm-orb pm-orb-1" />
@@ -839,72 +853,52 @@ function AuthenticatedShell({
           </button>
         </div>
 
-        {canUseAi ? (
-          <button
-            id="open-ai-copilot-btn"
-            data-tour-id="ai-copilot-trigger"
-            type="button"
-            className="btn btn-primary"
-            style={{ width: "100%", marginBottom: 10, justifyContent: "flex-start" }}
-            aria-label={sidebarCollapsed && !isMobileViewport ? "AI Store Copilot" : undefined}
-            title="AI Store Copilot"
-            onClick={() => {
-              setMobileNavOpen(false);
-              setCopilotOpen(true);
-            }}
-          >
-            <span className="nav-icon-tile" style={{ width: 22, height: 22 }} aria-hidden="true">
-              <Sparkles size={15} />
-            </span>
-            <span>AI Store Copilot</span>
-            <span className="nav-badge">Gemini</span>
-          </button>
-        ) : null}
+        <div className="sidebar-nav-scroll">
+          <div className="nav-section-label">Store Operations</div>
+          <nav className="nav-list" aria-label="Store operations">
+            {renderNavBtn("overview", BarChart3, "violet")}
+            {renderNavBtn(
+              "pos",
+              ScanBarcode,
+              "teal",
+              <span className="nav-badge">Lane 01</span>,
+            )}
+            {renderNavBtn("catalog", Boxes, "indigo")}
+            {renderNavBtn(
+              "operations",
+              PackageCheck,
+              "amber",
+              totalOpsAlerts > 0 && preferences.blockedAlertsEnabled ? (
+                <span className="nav-badge alert">{totalOpsAlerts}</span>
+              ) : undefined,
+            )}
+            {renderNavBtn("loyalty", Gift, "rose")}
+          </nav>
 
-        <div className="nav-section-label">Store Operations</div>
-        <nav className="nav-list" aria-label="Store operations">
-          {renderNavBtn("overview", BarChart3, "violet")}
-          {renderNavBtn(
-            "pos",
-            ScanBarcode,
-            "teal",
-            <span className="nav-badge">Lane 01</span>,
-          )}
-          {renderNavBtn("catalog", Boxes, "indigo")}
-          {renderNavBtn(
-            "operations",
-            PackageCheck,
-            "amber",
-            totalOpsAlerts > 0 && preferences.blockedAlertsEnabled ? (
-              <span className="nav-badge alert">{totalOpsAlerts}</span>
-            ) : undefined,
-          )}
-          {renderNavBtn("loyalty", Gift, "rose")}
-        </nav>
+          {allowedTabs.includes("abc-lp") ||
+          allowedTabs.includes("forecasting") ||
+          allowedTabs.includes("shift-diagnostics") ||
+          allowedTabs.includes("admin") ? (
+            <>
+              <div className="nav-section-label">Retail Intelligence</div>
+              <nav className="nav-list" aria-label="Retail intelligence">
+                {renderNavBtn("shift-diagnostics", Sun, "orange")}
+                {renderNavBtn("abc-lp", Grid3X3, "rose")}
+                {renderNavBtn("forecasting", TrendingUp, "emerald")}
+                {renderNavBtn("admin", ShieldCheck, "indigo")}
+              </nav>
+            </>
+          ) : null}
 
-        {allowedTabs.includes("abc-lp") ||
-        allowedTabs.includes("forecasting") ||
-        allowedTabs.includes("shift-diagnostics") ||
-        allowedTabs.includes("admin") ? (
-          <>
-            <div className="nav-section-label">Retail Intelligence</div>
-            <nav className="nav-list" aria-label="Retail intelligence">
-              {renderNavBtn("shift-diagnostics", Sun, "orange")}
-              {renderNavBtn("abc-lp", Grid3X3, "rose")}
-              {renderNavBtn("forecasting", TrendingUp, "emerald")}
-              {renderNavBtn("admin", ShieldCheck, "indigo")}
-            </nav>
-          </>
-        ) : null}
-
-        {allowedTabs.includes("appearance") ? (
-          <>
-            <div className="nav-section-label">Workspace Studio</div>
-            <nav className="nav-list" aria-label="Workspace studio">
-              {renderNavBtn("appearance", Palette, "violet")}
-            </nav>
-          </>
-        ) : null}
+          {allowedTabs.includes("appearance") ? (
+            <>
+              <div className="nav-section-label">Workspace Studio</div>
+              <nav className="nav-list" aria-label="Workspace studio">
+                {renderNavBtn("appearance", Palette, "violet")}
+              </nav>
+            </>
+          ) : null}
+        </div>
 
         <div className="sidebar-footer">
           <ThemeSwitcher
@@ -1088,6 +1082,8 @@ function AuthenticatedShell({
 
             {canUseAi ? (
               <button
+                id="open-ai-copilot-btn"
+                data-tour-id="ai-copilot-trigger"
                 type="button"
                 data-testid="topbar-ai-trigger"
                 className={`pm-theme-menu-trigger${copilotOpen ? " is-active" : ""}`}
@@ -1207,7 +1203,20 @@ function AuthenticatedShell({
             <ErrorBoundary key={activeTab} scope={TAB_LABELS[activeTab]}>
               <Suspense
                 fallback={
-                  <div className="panel">Loading SupermarketOS module...</div>
+                  <div
+                    className="panel pm-route-skeleton"
+                    role="status"
+                    aria-busy="true"
+                    aria-label={`Loading ${TAB_LABELS[activeTab]}`}
+                  >
+                    <div className="pm-route-skeleton-bar is-title" />
+                    <div className="pm-route-skeleton-bar is-sub" />
+                    <div className="pm-route-skeleton-grid">
+                      <span />
+                      <span />
+                      <span />
+                    </div>
+                  </div>
                 }
               >
                 <div key={activeTab} className="view-stage">
@@ -1325,13 +1334,26 @@ function AuthenticatedShell({
             </ErrorBoundary>
           ) : null}
 
-          {/* Keep PosTerminalView mounted inside its OWN stable ErrorBoundary across tab switches so
+          {/* Keep PosTerminalView mounted after first visit inside its OWN stable ErrorBoundary across tab switches so
               active basket, loyalty member, coupon & offline state NEVER wipe on tab change (FE-01, H-17) */}
-          {allowedTabs.includes("pos") ? (
+          {allowedTabs.includes("pos") && hasVisitedPos ? (
             <ErrorBoundary scope={TAB_LABELS.pos}>
               <Suspense
                 fallback={
-                  <div className="panel">Loading Offline-First POS...</div>
+                  <div
+                    className="panel pm-route-skeleton"
+                    role="status"
+                    aria-busy="true"
+                    aria-label="Loading POS Checkout"
+                  >
+                    <div className="pm-route-skeleton-bar is-title" />
+                    <div className="pm-route-skeleton-bar is-sub" />
+                    <div className="pm-route-skeleton-grid">
+                      <span />
+                      <span />
+                      <span />
+                    </div>
+                  </div>
                 }
               >
                 <div style={{ display: activeTab === "pos" ? "block" : "none" }}>

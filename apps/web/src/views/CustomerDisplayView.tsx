@@ -102,7 +102,7 @@ export function CustomerDisplayView() {
             S
           </div>
           <div>
-            <h1 style={{ margin: 0, fontSize: 22, fontFamily: "var(--font-display)", fontWeight: 800, letterSpacing: "-0.025em" }}>
+            <h1 style={{ margin: 0, fontSize: 22, fontFamily: "var(--font-display)", fontWeight: 800, letterSpacing: "-0.025em", textWrap: "balance" }}>
               {state.storeName}
             </h1>
             <div className="heading-rule" aria-hidden="true" />
@@ -182,11 +182,10 @@ export function CustomerDisplayView() {
             <div
               id="cfd-welcome-card"
               style={{
-                padding: "44px 24px",
+                padding: "36px 20px 28px",
                 textAlign: "center",
-                borderRadius: 10,
-                border: "1px dashed var(--border-strong)",
-                background: "var(--bg-canvas)",
+                borderTop: "1px solid var(--border-hairline)",
+                background: "transparent",
               }}
             >
               <Sparkles
@@ -197,8 +196,8 @@ export function CustomerDisplayView() {
               <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>
                 Welcome to {state.storeName}
               </div>
-              <p style={{ margin: 0, color: "var(--ink-secondary)", fontSize: 14 }}>
-                Your items, automatic promotions, and instant KHQR / PromptPay / PayNow QR payment codes will appear here as the cashier scans.
+              <p style={{ margin: "0 auto", maxWidth: "56ch", color: "var(--ink-secondary)", fontSize: 14, textWrap: "pretty" }}>
+                Your items, automatic promotions, and instant KHQR / PromptPay / PayNow QR payment codes will appear here as the cashier&nbsp;scans.
               </p>
             </div>
           ) : (
@@ -286,7 +285,7 @@ export function CustomerDisplayView() {
               </div>
             )}
 
-            <div className="totals-box" style={{ marginTop: 14 }}>
+            <div className="totals-box cfd-totals-breakdown" style={{ marginTop: 14 }}>
               <div className="total-row">
                 <span>Subtotal</span>
                 <span className="mono">{formatCurrency(state.subtotalCents, state.primaryCurrency)}</span>

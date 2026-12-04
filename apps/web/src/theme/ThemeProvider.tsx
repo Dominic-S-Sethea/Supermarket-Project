@@ -958,8 +958,18 @@ function normalizeLandingRoute(value: unknown): DefaultLandingRoute {
   return DEFAULT_WORKSPACE_PREFERENCES.defaultLandingRoute;
 }
 
+function getAutoMatchedDisplayResolution(): DisplayResolutionId {
+  return detectScreenResolution().matchedPresetId ?? DEFAULT_DISPLAY_RESOLUTION;
+}
+
 function sanitizePreferences(raw: unknown): WorkspacePreferences {
-  if (!raw || typeof raw !== "object") return DEFAULT_WORKSPACE_PREFERENCES;
+  const autoResolution = getAutoMatchedDisplayResolution();
+  if (!raw || typeof raw !== "object") {
+    return {
+      ...DEFAULT_WORKSPACE_PREFERENCES,
+      displayResolution: autoResolution,
+    };
+  }
   const candidate = raw as Partial<WorkspacePreferences>;
   const validFonts = new Set<FontPresetId>(FONT_PRESETS.map((f) => f.id));
   const validScales = new Set<FontScaleId>([
@@ -1007,7 +1017,7 @@ function sanitizePreferences(raw: unknown): WorkspacePreferences {
       candidate.displayResolution &&
       VALID_DISPLAY_RESOLUTION_IDS.has(candidate.displayResolution)
         ? candidate.displayResolution
-        : DEFAULT_WORKSPACE_PREFERENCES.displayResolution,
+        : autoResolution,
     customResolution: sanitizeCustomResolution(candidate.customResolution),
     defaultLandingRoute: normalizeLandingRoute(candidate.defaultLandingRoute),
     defaultTaskView:
@@ -1049,14 +1059,16 @@ function sanitizePreferences(raw: unknown): WorkspacePreferences {
 }
 
 function readStoredPreferences(): WorkspacePreferences {
-  if (typeof window === "undefined") return DEFAULT_WORKSPACE_PREFERENCES;
+  const autoDefaults: WorkspacePreferences = {
+    ...DEFAULT_WORKSPACE_PREFERENCES,
+    displayResolution: getAutoMatchedDisplayResolution(),
+  };
+  if (typeof window === "undefined") return autoDefaults;
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
-    return raw
-      ? sanitizePreferences(JSON.parse(raw))
-      : DEFAULT_WORKSPACE_PREFERENCES;
+    return raw ? sanitizePreferences(JSON.parse(raw)) : autoDefaults;
   } catch {
-    return DEFAULT_WORKSPACE_PREFERENCES;
+    return autoDefaults;
   }
 }
 
@@ -1336,7 +1348,10 @@ export function ThemeProvider({ children, sessionUserId }: ThemeProviderProps) {
       }
       dirtyRef.current = false;
       setState(DEFAULT_THEME);
-      setPreferences(DEFAULT_WORKSPACE_PREFERENCES);
+      setPreferences({
+        ...DEFAULT_WORKSPACE_PREFERENCES,
+        displayResolution: getAutoMatchedDisplayResolution(),
+      });
       try {
         window.localStorage.removeItem(STORAGE_KEY);
         window.localStorage.removeItem(SETTINGS_KEY);
@@ -1462,7 +1477,10 @@ export function ThemeProvider({ children, sessionUserId }: ThemeProviderProps) {
     }
     dirtyRef.current = false;
     setState(DEFAULT_THEME);
-    setPreferences(DEFAULT_WORKSPACE_PREFERENCES);
+    setPreferences({
+      ...DEFAULT_WORKSPACE_PREFERENCES,
+      displayResolution: getAutoMatchedDisplayResolution(),
+    });
     try {
       window.localStorage.removeItem(STORAGE_KEY);
       window.localStorage.removeItem(SETTINGS_KEY);

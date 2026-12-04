@@ -1,4 +1,4 @@
-import { memo, type RefObject, useEffect, useState } from "react";
+import { memo, type RefObject, useEffect, useRef, useState } from "react";
 
 /**
  * Isolated POS barcode scan bar so per-keystroke / USB HID scanner input
@@ -24,9 +24,12 @@ export const PosScanBar = memo(function PosScanBar({
   onScan: (rawCode: string) => boolean;
 }) {
   const [scanInput, setScanInput] = useState("");
+  const wasActiveRef = useRef(false);
 
   useEffect(() => {
-    if (!isActive || inputDisabled || modalOpen) return;
+    const becameActive = isActive && !wasActiveRef.current;
+    wasActiveRef.current = isActive;
+    if (!becameActive || inputDisabled || modalOpen) return;
     if (
       typeof document !== "undefined" &&
       document.querySelector('[data-supermarket-dialog-overlay="true"]') !== null

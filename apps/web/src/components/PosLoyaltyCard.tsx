@@ -1,3 +1,4 @@
+import { useRef, useState } from "react";
 import { formatMoney } from "@supermarket/shared/money";
 import { Ticket, UserCheck, X } from "lucide-react";
 
@@ -53,6 +54,16 @@ export function PosLoyaltyCard({
   onApplyCoupon: () => void;
   onRemoveCoupon: () => void;
 }) {
+  const [memberOpen, setMemberOpen] = useState(false);
+  const [couponOpen, setCouponOpen] = useState(false);
+  const memberInputRef = useRef<HTMLInputElement>(null);
+  const couponInputRef = useRef<HTMLInputElement>(null);
+
+  const memberExpanded =
+    memberOpen || Boolean(customerLookupInput.trim()) || customerResults.length > 0;
+  const couponExpanded =
+    couponOpen || Boolean(couponInput.trim()) || Boolean(couponFeedback);
+
   return (
     <div
       className="pos-loyalty-card"
@@ -64,6 +75,39 @@ export function PosLoyaltyCard({
         flexDirection: "column",
       }}
     >
+      {(!attachedCustomer && !memberExpanded) || (!appliedCoupon && !couponExpanded) ? (
+        <div className="pos-loyalty-toggles">
+          {!attachedCustomer && !memberExpanded ? (
+            <button
+              id="pos-expand-member-btn"
+              type="button"
+              className="btn btn-sm"
+              style={{ flex: 1, justifyContent: "center" }}
+              onClick={() => {
+                setMemberOpen(true);
+                window.setTimeout(() => memberInputRef.current?.focus(), 0);
+              }}
+            >
+              <UserCheck size={13} aria-hidden="true" /> + Member
+            </button>
+          ) : null}
+          {!appliedCoupon && !couponExpanded ? (
+            <button
+              id="pos-expand-coupon-btn"
+              type="button"
+              className="btn btn-sm"
+              style={{ flex: 1, justifyContent: "center" }}
+              onClick={() => {
+                setCouponOpen(true);
+                window.setTimeout(() => couponInputRef.current?.focus(), 0);
+              }}
+            >
+              <Ticket size={13} aria-hidden="true" /> + Coupon
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {attachedCustomer ? (
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
           <span style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -77,26 +121,30 @@ export function PosLoyaltyCard({
             type="button"
             className="btn btn-sm"
             aria-label="Detach loyalty customer"
-            onClick={onDetachCustomer}
+            onClick={() => {
+              setMemberOpen(false);
+              onDetachCustomer();
+            }}
           >
             <X size={12} aria-hidden="true" />
           </button>
         </div>
-      ) : (
+      ) : memberExpanded ? (
         <div style={{ display: "flex", gap: 6 }}>
           <input
+            ref={memberInputRef}
             id="pos-customer-lookup"
             aria-label="Loyalty customer phone or name"
-            className="input"
-            style={{ fontSize: 12, padding: "5px 8px", flex: 1, minWidth: 0 }}
+            className="input pos-loyalty-input"
+            style={{ padding: "5px 8px", flex: 1, minWidth: 0 }}
             placeholder="Loyalty phone or name..."
             value={customerLookupInput}
             onChange={(e) => onCustomerLookupInputChange(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                onLookupCustomer();
-              }
+              if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+              e.preventDefault();
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+              onLookupCustomer();
             }}
           />
           <button
@@ -108,8 +156,22 @@ export function PosLoyaltyCard({
           >
             Find
           </button>
+          {customerResults.length === 0 ? (
+            <button
+              id="pos-collapse-member-btn"
+              type="button"
+              className="btn btn-sm"
+              aria-label="Close member lookup"
+              onClick={() => {
+                setMemberOpen(false);
+                onCustomerLookupInputChange("");
+              }}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
-      )}
+      ) : null}
 
       {customerResults.length > 0 && !attachedCustomer && (
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -119,7 +181,10 @@ export function PosLoyaltyCard({
               type="button"
               className="btn btn-sm"
               style={{ justifyContent: "space-between", fontSize: 11.5 }}
-              onClick={() => onSelectCustomer(c)}
+              onClick={() => {
+                setMemberOpen(false);
+                onSelectCustomer(c);
+              }}
             >
               <span>
                 {c.fullName} ({c.phone})
@@ -153,26 +218,30 @@ export function PosLoyaltyCard({
             type="button"
             className="btn btn-sm"
             aria-label="Remove coupon"
-            onClick={onRemoveCoupon}
+            onClick={() => {
+              setCouponOpen(false);
+              onRemoveCoupon();
+            }}
           >
             <X size={12} aria-hidden="true" />
           </button>
         </div>
-      ) : (
+      ) : couponExpanded ? (
         <div style={{ display: "flex", gap: 6 }}>
           <input
+            ref={couponInputRef}
             id="pos-coupon-input"
             aria-label="Loyalty coupon code"
-            className="input mono"
-            style={{ fontSize: 12, padding: "5px 8px", flex: 1, minWidth: 0 }}
+            className="input mono pos-loyalty-input"
+            style={{ padding: "5px 8px", flex: 1, minWidth: 0 }}
             placeholder="Coupon code (e.g., SAVE5-...)..."
             value={couponInput}
             onChange={(e) => onCouponInputChange(e.target.value.toUpperCase())}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                onApplyCoupon();
-              }
+              if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+              e.preventDefault();
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+              onApplyCoupon();
             }}
           />
           <button
@@ -184,8 +253,22 @@ export function PosLoyaltyCard({
           >
             {validatingCoupon ? "..." : "Apply"}
           </button>
+          {!couponFeedback ? (
+            <button
+              id="pos-collapse-coupon-btn"
+              type="button"
+              className="btn btn-sm"
+              aria-label="Close coupon entry"
+              onClick={() => {
+                setCouponOpen(false);
+                onCouponInputChange("");
+              }}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
-      )}
+      ) : null}
 
       {couponFeedback && (
         <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }} role="status">
